@@ -723,18 +723,49 @@ mux_test_bind(const char *path)
 /* A client may connect while impersonating. Its process primary token still
  * matches the master, even if the pipe was opened under restrictions. */
 static void
-mux_restricted_writer_test(void)
+mux_assert_writer_denied(HANDLE writer)
 {
-	TOKEN_GROUPS *groups;
-	HANDLE token, restricted;
-	SID_AND_ATTRIBUTES limit = { 0 };
-	DWORD n = 0;
 	int listener, client, peer, connected, wrote = -1, connect_errno;
 	struct sockaddr_un addr = { 0 };
 	uid_t uid;
 	gid_t gid;
 	char byte;
 
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path),
+	    "\\\\.\\pipe\\openssh-test-restricted-%lu", GetCurrentProcessId());
+	listener = w32_mux_listener(addr.sun_path);
+	ASSERT_INT_NE(listener, -1);
+	client = w32_mux_socket(1000);
+	ASSERT_INT_NE(client, -1);
+	ASSERT_INT_NE(ImpersonateLoggedOnUser(writer), 0);
+	connected = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+	connect_errno = errno;
+	if (connected == 0)
+		wrote = write(client, "x", 1);
+	ASSERT_INT_NE(RevertToSelf(), 0);
+	if (connected == 0) {
+		ASSERT_INT_EQ(wrote, 1);
+		peer = accept(listener, NULL, NULL);
+		ASSERT_INT_NE(peer, -1);
+		ASSERT_INT_EQ(getpeereid(peer, &uid, &gid), 0);
+		ASSERT_INT_EQ(read(peer, &byte, 1), 1);
+		ASSERT_INT_EQ(w32_mux_check_writer(peer), -1);
+		ASSERT_INT_EQ(errno, EPERM);
+		ASSERT_INT_EQ(close(peer), 0);
+	} else
+		ASSERT_INT_EQ(connect_errno, EACCES);
+	ASSERT_INT_EQ(close(client), 0);
+	ASSERT_INT_EQ(close(listener), 0);
+}
+
+static void
+mux_restricted_writer_test(void)
+{
+	TOKEN_GROUPS *groups;
+	HANDLE token, restricted;
+	SID_AND_ATTRIBUTES limit = { 0 };
+	DWORD n = 0;
 	TEST_START("mux rejects restricted effective pipe identity");
 	ASSERT_INT_NE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
 	    &token), 0);
@@ -754,33 +785,33 @@ mux_restricted_writer_test(void)
 	free(groups);
 	CloseHandle(token);
 
-	addr.sun_family = AF_UNIX;
-	snprintf(addr.sun_path, sizeof(addr.sun_path),
-	    "\\\\.\\pipe\\openssh-test-restricted-%lu", GetCurrentProcessId());
-	listener = w32_mux_listener(addr.sun_path);
-	ASSERT_INT_NE(listener, -1);
-	client = w32_mux_socket(1000);
-	ASSERT_INT_NE(client, -1);
-	ASSERT_INT_NE(ImpersonateLoggedOnUser(restricted), 0);
-	connected = connect(client, (struct sockaddr *)&addr, sizeof(addr));
-	connect_errno = errno;
-	if (connected == 0)
-		wrote = write(client, "x", 1);
-	ASSERT_INT_NE(RevertToSelf(), 0);
+	mux_assert_writer_denied(restricted);
 	CloseHandle(restricted);
-	if (connected == 0) {
-		ASSERT_INT_EQ(wrote, 1);
-		peer = accept(listener, NULL, NULL);
-		ASSERT_INT_NE(peer, -1);
-		ASSERT_INT_EQ(getpeereid(peer, &uid, &gid), 0);
-		ASSERT_INT_EQ(read(peer, &byte, 1), 1);
-		ASSERT_INT_EQ(w32_mux_check_writer(peer), -1);
-		ASSERT_INT_EQ(errno, EPERM);
-		ASSERT_INT_EQ(close(peer), 0);
-	} else
-		ASSERT_INT_EQ(connect_errno, EACCES);
-	ASSERT_INT_EQ(close(client), 0);
-	ASSERT_INT_EQ(close(listener), 0);
+	TEST_DONE();
+}
+
+static void
+mux_other_logon_test(void)
+{
+	HANDLE token, other;
+	TOKEN_STATISTICS before, after;
+	DWORD len;
+
+	TEST_START("mux isolates separate logons of the same account");
+	/* NEW_CREDENTIALS clones the local identity with a fresh logon LUID.
+	 * The fixture accesses only a local pipe, never a network resource. */
+	ASSERT_INT_NE(LogonUserW(L"openssh-mux-fixture", L".", L"unused",
+	    LOGON32_LOGON_NEW_CREDENTIALS, LOGON32_PROVIDER_WINNT50, &other), 0);
+	ASSERT_INT_NE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token), 0);
+	ASSERT_INT_NE(GetTokenInformation(token, TokenStatistics, &before,
+	    sizeof(before), &len), 0);
+	ASSERT_INT_NE(GetTokenInformation(other, TokenStatistics, &after,
+	    sizeof(after), &len), 0);
+	ASSERT_INT_NE(memcmp(&before.AuthenticationId, &after.AuthenticationId,
+	    sizeof(LUID)), 0);
+	mux_assert_writer_denied(other);
+	CloseHandle(other);
+	CloseHandle(token);
 	TEST_DONE();
 }
 
@@ -998,5 +1029,6 @@ socket_tests()
 	socket_select_tests();
 	socket_typical_ssh_payload_tests();
 	mux_restricted_writer_test();
+	mux_other_logon_test();
 	mux_pipe_tests();
 }
