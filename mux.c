@@ -3251,6 +3251,20 @@ muxclient(const char *path)
 			error_f("master forward request failed");
 			return -1;
 		}
+#ifdef WINDOWS
+		if (options.session_type == SESSION_TYPE_NONE) {
+			if (!options.control_persist && !options.fork_after_authentication) {
+				/* Retain the forwarding passenger until the master exits. */
+				struct sshbuf *m = sshbuf_new();
+				if (m == NULL)
+					fatal_f("sshbuf_new");
+				(void)mux_client_read_packet(sock, m);
+				sshbuf_free(m);
+			}
+			close(sock);
+			exit(0);
+		}
+#endif
 		mux_client_request_session(sock);
 		return -1;
 	case SSHMUX_COMMAND_STDIO_FWD:

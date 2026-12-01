@@ -340,11 +340,15 @@ window-change requests to that session. Zero pixel dimensions mean unknown.
 A client requesting a tty must fall back to a direct connection if the
 master does not advertise this extension.
 
-Windows ControlPersist auto-starts a separate, initially owned master and
-waits for authentication/listener readiness before sending a mux request.
-Startup uses Windows 10 job-list process attributes; failure falls back to
-a direct connection. ControlMaster=autoask does not auto-start a persistent
-master on Windows: it falls back directly without weakening consent policy.
+Windows ControlPersist starts an owned master for ControlMaster=yes or auto.
+It inherits a private argument section, a readiness event and explicit
+startup stdio. The master runs a permitted LocalCommand and waits for pending
+forward confirmations before publishing its listener. Authentication failure
+ends the invocation. An auto client may attach to a competing ready master.
+Unsupported Windows job-list startup and ask/autoask use the direct path
+when there is no suitable master. ProxyCommand=- keeps the caller-supplied
+transport in the foreground client. A forwarding-only passenger
+never requests a remote shell.
 SFTP/SCP retain their upstream ControlMaster=no policy (reuse only).
 
 XXX TODO

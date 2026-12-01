@@ -428,7 +428,7 @@ add_remote_forward(Options *options, const struct Forward *newfwd)
 	fwd->allocated_port = 0;
 }
 
-static void
+void
 clear_forwardings(Options *options)
 {
 	int i;

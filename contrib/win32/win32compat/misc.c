@@ -491,7 +491,7 @@ daemon(int nochdir, int noclose)
  * primitives; the policy lives in ssh.c.
  */
 
-/* Child-only marker containing an inherited readiness event handle. */
+/* Child-only marker naming the inherited ready event and argument section. */
 #define W32_CONTROLPERSIST_ENV "SSH_CONTROLPERSIST_MASTER"
 /* The port targets older SDK APIs; this optional attribute needs Windows 10. */
 #ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
@@ -539,22 +539,62 @@ env_block_set(const wchar_t *entry)
 	return block;
 }
 
+/* Keep passenger arguments available for Match command without putting them
+ * on the long-lived process command line. This unnamed section is inherited
+ * explicitly; the child consumes it before executing any config helpers. */
+#define MASTER_ARGS_MAX (256 * 1024)
+
+static HANDLE
+master_args_section(char *const args[], DWORD *size)
+{
+	size_t len, total = 0;
+	HANDLE mapping, readonly = NULL;
+	char *view, *p;
+
+	for (int i = 0; args[i]; i++) {
+		len = strlen(args[i]) + 1;
+		if (len > MASTER_ARGS_MAX - total)
+			return NULL;
+		total += len;
+	}
+	*size = (DWORD)total;
+	if ((mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL,
+	    PAGE_READWRITE, 0, *size, NULL)) == NULL)
+		return NULL;
+	if ((view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, *size)) == NULL) {
+		CloseHandle(mapping);
+		return NULL;
+	}
+	p = view;
+	for (int i = 0; args[i]; i++) {
+		len = strlen(args[i]) + 1;
+		memcpy(p, args[i], len);
+		p += len;
+	}
+	UnmapViewOfFile(view);
+	if (!DuplicateHandle(GetCurrentProcess(), mapping, GetCurrentProcess(),
+	    &readonly, FILE_MAP_READ, TRUE, 0))
+		readonly = NULL;
+	CloseHandle(mapping);
+	return readonly;
+}
+
 /*
  * Spawn a detached background ssh process (this same executable) with the
  * given arguments to act as a persistent mux master. The child shares this
  * process's console so it can prompt for authentication, and is deliberately
  * NOT registered as a tracked child. A kill-on-close job owns it until
  * readiness is acknowledged; abandoning startup cannot leave an orphan.
- * Only the event and deliberately chosen startup stdio handles are inherited.
+ * The handle list contains the event, argument section and startup stdio.
  */
 intptr_t
-w32_spawn_control_master(char *const args[], intptr_t *ready_event,
+w32_spawn_control_master(char *const args[], int command_stdout, intptr_t *ready_event,
     intptr_t *startup_job)
 {
 	wchar_t exe_w[32768], env_entry[96];
-	char *exe = NULL, *cmdline = NULL;
+	DWORD arg_size;
 	wchar_t *cmdline_w = NULL, *env = NULL;
-	HANDLE event = NULL, job = NULL, inherited[4] = { NULL };
+	HANDLE event = NULL, job = NULL, inherited[5] = { NULL };
 	STARTUPINFOEXW si;
 	PROCESS_INFORMATION pi;
 	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -574,17 +614,12 @@ w32_spawn_control_master(char *const args[], intptr_t *ready_event,
 		error("%s: GetModuleFileName failed: %d", __func__, GetLastError());
 		return -1;
 	}
-	if ((exe = utf16_to_utf8(exe_w)) == NULL) {
-		errno = ENOMEM;
-		return -1;
-	}
-	/* build "<exe>" <args...> ; exe path is absolute so no module prepend */
-	if ((cmdline = build_commandline_string(exe, args, FALSE)) == NULL)
+	/* An explicit application name and quoted argv[0], with no other args. */
+	if ((cmdline_w = calloc(len + 3, sizeof(*cmdline_w))) == NULL)
 		goto done;
-	if ((cmdline_w = utf8_to_utf16(cmdline)) == NULL) {
-		errno = ENOMEM;
+	swprintf_s(cmdline_w, len + 3, L"\"%ls\"", exe_w);
+	if ((inherited[4] = master_args_section(args, &arg_size)) == NULL)
 		goto done;
-	}
 
 	if ((event = CreateEventW(&sa, TRUE, FALSE, NULL)) == NULL) {
 		error("%s: CreateEvent failed: %d", __func__, GetLastError());
@@ -594,7 +629,9 @@ w32_spawn_control_master(char *const args[], intptr_t *ready_event,
 	/* the child reads this marker to learn it is the persistent master
 	 * and which event to signal when its control socket is up */
 	swprintf_s(env_entry, _countof(env_entry),
-	    L"" W32_CONTROLPERSIST_ENV L"=%llu", (unsigned long long)(uintptr_t)event);
+	    L"" W32_CONTROLPERSIST_ENV L"=%llu,%llu,%lu",
+	    (unsigned long long)(uintptr_t)event,
+	    (unsigned long long)(uintptr_t)inherited[4], arg_size);
 	if ((env = env_block_set(env_entry)) == NULL) {
 		errno = ENOMEM;
 		goto done;
@@ -606,8 +643,11 @@ w32_spawn_control_master(char *const args[], intptr_t *ready_event,
 	inherited[0] = event;
 	inherited[1] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ |
 	    FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-	inherited[2] = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
-	    FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	if (!command_stdout ||
+	    !DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE),
+	    GetCurrentProcess(), &inherited[2], 0, TRUE, DUPLICATE_SAME_ACCESS))
+		inherited[2] = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+		    FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
 	if (inherited[2] == INVALID_HANDLE_VALUE)
 		inherited[2] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ |
 		    FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
@@ -615,7 +655,7 @@ w32_spawn_control_master(char *const args[], intptr_t *ready_event,
 	    GetCurrentProcess(), &inherited[3], 0, TRUE, DUPLICATE_SAME_ACCESS))
 		inherited[3] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ |
 		    FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-	for (i = 1; i < 4; i++)
+	for (i = 1; i < 5; i++)
 		if (inherited[i] == NULL || inherited[i] == INVALID_HANDLE_VALUE)
 			goto done;
 	si.StartupInfo.cb = sizeof(si);
@@ -672,23 +712,21 @@ done:
 	}
 	if (pi.hThread)
 		CloseHandle(pi.hThread);
-	for (i = 1; i < 4; i++)
+	for (i = 1; i < 5; i++)
 		if (inherited[i] && inherited[i] != INVALID_HANDLE_VALUE)
 			CloseHandle(inherited[i]);
 	if (attr_initialized)
 		DeleteProcThreadAttributeList(si.lpAttributeList);
 	free(si.lpAttributeList);
 	free(env);
-	free(exe);
-	free(cmdline);
 	free(cmdline_w);
 	return ret;
 }
 
 /*
  * Wait for the spawned master to become ready or fail. Returns 1 when the
- * ready event was signaled (the control socket is up), 0 when the process
- * exited without signaling it, -1 on timeout or error.
+ * ready event was signaled, 2 for a listener collision, 0 for another child
+ * exit, and -1 for a timeout or wait error.
  */
 int
 w32_wait_controlpersist_ready(intptr_t proc, intptr_t ready_event,
@@ -701,8 +739,10 @@ w32_wait_controlpersist_ready(intptr_t proc, intptr_t ready_event,
 		switch (WaitForMultipleObjects(2, handles, FALSE, 0)) {
 		case WAIT_OBJECT_0:
 			return 1;
-		case WAIT_OBJECT_0 + 1:
-			return 0;
+		case WAIT_OBJECT_0 + 1: {
+			DWORD code;
+			return GetExitCodeProcess(handles[1], &code) && code == 254 ? 2 : 0;
+		}
 		case WAIT_TIMEOUT:
 			break;
 		default:
@@ -758,37 +798,68 @@ w32_close_handle(intptr_t h)
 		CloseHandle((HANDLE)h);
 }
 
-/* TRUE if this process was spawned as a persistent master (see above) */
+/* Decode the private startup handles exactly once, before parsing options. */
+void
+w32_controlpersist_args(int *argc, char ***argv)
+{
+	char *marker = NULL, *end, *p;
+	char **args;
+	size_t len, count = 0;
+	unsigned long long number;
+	HANDLE handles[2];
+	DWORD size, flags;
+	const char *view;
+	char *copy;
+
+	_dupenv_s(&marker, &len, W32_CONTROLPERSIST_ENV);
+	controlpersist_master = marker != NULL;
+	if (marker == NULL)
+		return;
+	if (*argc != 1 || _putenv_s(W32_CONTROLPERSIST_ENV, "") != 0)
+		fatal("invalid persistent master invocation");
+	p = marker;
+	for (int i = 0; i < 2; i++) {
+		errno = 0;
+		number = _strtoui64(p, &end, 10);
+		handles[i] = (HANDLE)(uintptr_t)number;
+		if (errno || end == p || *end != ',' || number != (uintptr_t)number ||
+		    (intptr_t)handles[i] <= 0 ||
+		    !GetHandleInformation(handles[i], &flags) || !(flags & HANDLE_FLAG_INHERIT) ||
+		    !SetHandleInformation(handles[i], HANDLE_FLAG_INHERIT, 0))
+			fatal("invalid persistent master handle");
+		p = end + 1;
+	}
+	size = strtoul(p, &end, 10);
+	if (end == p || *end || !size || size > MASTER_ARGS_MAX ||
+	    (view = MapViewOfFile(handles[1], FILE_MAP_READ, 0, 0, size)) == NULL)
+		fatal("invalid persistent master arguments");
+	if ((copy = malloc(size)) == NULL)
+		fatal("allocating persistent master arguments");
+	memcpy(copy, view, size);
+	UnmapViewOfFile(view);
+	CloseHandle(handles[1]);
+	if (copy[size - 1] != 0)
+		fatal("unterminated persistent master argument");
+	for (DWORD i = 0; i < size; i++)
+		if (copy[i] == 0)
+			count++;
+	if ((args = calloc(count + 1, sizeof(*args))) == NULL)
+		fatal("allocating persistent master arguments");
+	p = copy;
+	for (size_t i = 0; i < count; i++) {
+		args[i] = p;
+		p += strlen(p) + 1;
+	}
+	free(marker);
+	controlpersist_ready_event = handles[0];
+	*argc = (int)count;
+	*argv = args;
+}
+
 int
 w32_is_controlpersist_master(void)
 {
-	char *val = NULL;
-	char *end;
-	size_t len = 0;
-	unsigned long long value;
-	DWORD flags;
-
-	if (controlpersist_master != -1)
-		return controlpersist_master;
-
-	_dupenv_s(&val, &len, W32_CONTROLPERSIST_ENV);
-	controlpersist_master = val != NULL;
-	if (val != NULL) {
-		/* Do not propagate the marker or event into ProxyCommand children. */
-		if (_putenv_s(W32_CONTROLPERSIST_ENV, "") != 0)
-			fatal("cannot clear persistent master environment marker");
-		errno = 0;
-		value = _strtoui64(val, &end, 10);
-		controlpersist_ready_event = (HANDLE)(uintptr_t)value;
-		if (errno != 0 || end == val || *end != '\0' || value == 0 ||
-		    value != (uintptr_t)value || (intptr_t)value < 0 ||
-		    !GetHandleInformation(controlpersist_ready_event, &flags) ||
-		    !(flags & HANDLE_FLAG_INHERIT) ||
-		    !SetHandleInformation(controlpersist_ready_event, HANDLE_FLAG_INHERIT, 0))
-			fatal("invalid persistent master environment marker");
-	}
-	free(val);
-	return controlpersist_master;
+	return controlpersist_master == 1;
 }
 
 /* detach the persistent master from the shared console once auth is done */
@@ -1578,7 +1649,7 @@ readpassphrase(const char *prompt, char *outBuf, size_t outBufLen, int flags)
 		} else if (ch == L'\b') { /* backspace */
 			if (current_index > 0) {
 				if (flags & RPP_ECHO_ON)
-					wprintf_s(L"%c \b", ch);
+					_cputws(L"\b \b");
 
 				/* overwrite last character - remove any utf8 extended chars */
 				while (current_index > 0 && (outBuf[current_index - 1] & 0xC0) == 0x80)
@@ -1612,7 +1683,7 @@ readpassphrase(const char *prompt, char *outBuf, size_t outBufLen, int flags)
 			current_index += utf8_read;
 
 			if(flags & RPP_ECHO_ON)
-				wprintf_s(L"%c", ch);
+				_putwch(ch);
 		}
 	}
 

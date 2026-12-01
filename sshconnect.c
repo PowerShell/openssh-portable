@@ -266,13 +266,21 @@ ssh_proxy_connect(struct ssh *ssh, const char *host, const char *host_arg,
 		fcntl(pin[1], F_SETFD, FD_CLOEXEC);
 		fcntl(pout[0], F_SETFD, FD_CLOEXEC);
 
+		int errfd = -1;
+		if (options.control_persist && options.control_path != NULL &&
+		    (errfd = open(_PATH_DEVNULL, O_WRONLY)) == -1)
+			fatal_f("open null device: %s", strerror(errno));
 		if (posix_spawn_file_actions_init(&actions) != 0 ||
 			posix_spawn_file_actions_adddup2(&actions, pin[0], STDIN_FILENO) != 0 ||
-			posix_spawn_file_actions_adddup2(&actions, pout[1], STDOUT_FILENO) != 0)
+			posix_spawn_file_actions_adddup2(&actions, pout[1], STDOUT_FILENO) != 0 ||
+		    (errfd != -1 && posix_spawn_file_actions_adddup2(&actions,
+		    errfd, STDERR_FILENO) != 0))
 			fatal("posix_spawn initialization failed");
 		else if (posix_spawnp(&pid, spawn_argv[0], &actions, NULL, spawn_argv, NULL) != 0)
 			fatal("posix_spawnp: %s", strerror(errno));
 
+		if (errfd != -1)
+			close(errfd);
 		posix_spawn_file_actions_destroy(&actions);
 	}
 #else 

@@ -190,7 +190,8 @@ static void main_sigchld_handler(int);
 #ifdef WINDOWS
 static int ssh_controlpersist_spawn(struct ssh *);
 /* ControlPersist spawn/detach primitives, in contrib/win32/win32compat/misc.c */
-intptr_t w32_spawn_control_master(char *const args[], intptr_t *ready_event,
+void w32_controlpersist_args(int *, char ***);
+intptr_t w32_spawn_control_master(char *const args[], int, intptr_t *ready_event,
     intptr_t *startup_job);
 int w32_wait_controlpersist_ready(intptr_t proc, intptr_t ready_event,
     int timeout_ms);
@@ -671,7 +672,7 @@ main(int ac, char **av)
 	sanitise_stdfd();
 #ifdef WINDOWS
 	/* Consume startup state before configuration can run Match exec helpers. */
-	(void)w32_is_controlpersist_master();
+	w32_controlpersist_args(&ac, &av);
 #endif
 
 	/*
@@ -685,12 +686,20 @@ main(int ac, char **av)
 #ifndef HAVE_SETPROCTITLE
 	/* Prepare for later setproctitle emulation */
 	/* Save argv so it isn't clobbered by setproctitle() emulation */
-	saved_av = xcalloc(ac + 1, sizeof(*saved_av));
-	for (i = 0; i < ac; i++)
-		saved_av[i] = xstrdup(av[i]);
-	saved_av[i] = NULL;
-	compat_init_setproctitle(ac, av);
-	av = saved_av;
+#ifdef WINDOWS
+	if (w32_is_controlpersist_master()) {
+		/* Already a private argv copy; no further master is spawned. */
+		saved_av = av;
+	} else
+#endif
+	{
+		saved_av = xcalloc(ac + 1, sizeof(*saved_av));
+		for (i = 0; i < ac; i++)
+			saved_av[i] = xstrdup(av[i]);
+		saved_av[i] = NULL;
+		compat_init_setproctitle(ac, av);
+		av = saved_av;
+	}
 #endif
 
 	seed_rng();
@@ -1425,17 +1434,22 @@ main(int ac, char **av)
 	/* Parse the passenger invocation normally, then suppress its session in
 	 * the spawned master. Prepending -N would conflict with -s/SessionType. */
 	if (w32_is_controlpersist_master()) {
+		if (!options.control_persist || (options.control_master != SSHCTL_MASTER_AUTO &&
+		    options.control_master != SSHCTL_MASTER_YES) ||
+		    (options.proxy_command && strcmp(options.proxy_command, "-") == 0))
+			fatal("persistent master configuration changed during startup");
 		options.control_master = SSHCTL_MASTER_YES;
 		options.session_type = SESSION_TYPE_NONE;
 		options.request_tty = REQUEST_TTY_NO;
 		options.stdin_null = 1;
 		options.fork_after_authentication = 0;
-		options.permit_local_command = 0;
 		free(options.stdio_forward_host);
 		options.stdio_forward_host = NULL;
 		free(options.remote_command);
 		options.remote_command = NULL;
 		sshbuf_reset(command);
+		for (i = 0; i < ac; i++)
+			explicit_bzero(av[i], strlen(av[i]));
 	}
 #endif
 
@@ -1695,6 +1709,13 @@ main(int ac, char **av)
 		fatal("No ControlPath specified for \"-O\" command");
 	if (options.control_path != NULL) {
 		int sock;
+#ifdef WINDOWS
+		/* ProxyCommand=- supplies this invocation's actual transport. */
+		if (!muxclient_command && options.proxy_command != NULL &&
+		    strcmp(options.proxy_command, "-") == 0)
+			options.control_persist = 0;
+		else
+#endif
 		if ((sock = muxclient(options.control_path)) >= 0) {
 			if (ssh_packet_set_connection(ssh, sock, sock) == NULL)
 				fatal("ssh_packet_set_connection failed");
@@ -1705,8 +1726,8 @@ main(int ac, char **av)
 		/*
 		 * No master is running. If ControlPersist is requested and we
 		 * are not ourselves the spawned master, start one (a separate
-		 * process, since we cannot fork) and connect to it. On failure,
-		 * fall back to a direct, non-persistent connection. The master
+		 * process, since we cannot fork) and connect to it. Spawn and
+		 * policy fallbacks use a direct connection. The master
 		 * process keeps control_persist so its idle timeout applies.
 		 */
 		if (options.control_persist && !w32_is_controlpersist_master()) {
@@ -1927,30 +1948,34 @@ main(int ac, char **av)
  * to it as an ordinary mux client. Returns 1 if a session ran against the
  * spawned master (does not return in the common case, since muxclient()
  * exits), 0 if the master could not be established (caller falls back to a
- * direct, non-persistent connection).
+ * direct, non-persistent connection). Authentication failures are final.
  */
 static int
 ssh_controlpersist_spawn(struct ssh *ssh)
 {
 	intptr_t proc, ready_event, startup_job;
-	int r, sock;
+	int r, sock, cleanup;
 
-	/* only the auto-master, no-existing-master, session case applies */
+	/* A preconnected stdio transport belongs to the invoking process. */
 	if (!options.control_persist || options.control_path == NULL ||
 	    w32_is_controlpersist_master() ||
-	    (options.control_master != SSHCTL_MASTER_AUTO &&
-	    options.control_master != SSHCTL_MASTER_AUTO_ASK))
+	    (muxclient_command != SSHMUX_COMMAND_OPEN &&
+	    muxclient_command != SSHMUX_COMMAND_STDIO_FWD) ||
+	    options.control_master == SSHCTL_MASTER_NO)
 		return 0;
 
 	/* A detached master cannot reliably obtain per-passenger consent. */
-	if (options.control_master == SSHCTL_MASTER_AUTO_ASK) {
-		logit("ControlPersist with ControlMaster=autoask is not supported "
+	if (options.control_master == SSHCTL_MASTER_AUTO_ASK ||
+	    options.control_master == SSHCTL_MASTER_ASK) {
+		logit("ControlPersist with per-passenger confirmation is not supported "
 		    "on Windows; using a direct connection");
 		return 0;
 	}
 
 	debug_f("starting persistent mux master for %s", options.control_path);
-	proc = w32_spawn_control_master(saved_av + 1, &ready_event, &startup_job);
+	proc = w32_spawn_control_master(saved_av,
+	    options.permit_local_command && options.local_command != NULL,
+	    &ready_event, &startup_job);
 	if (proc == -1) {
 		error("could not start persistent control master");
 		return 0;
@@ -1962,23 +1987,32 @@ ssh_controlpersist_spawn(struct ssh *ssh)
 	 * Generous timeout: interactive auth may prompt.
 	 */
 	r = w32_wait_controlpersist_ready(proc, ready_event, 120 * 1000);
-	if (r != 1)
+	if (r != 1 && r != 2)
 		debug_f("persistent master %s", r == 0 ?
 		    "exited before it was ready" : "was not ready in time");
 	/* Release ownership before muxclient(), which normally exits. Failure
 	 * cancels only this startup and its descendants, never another master. */
-	r = w32_finish_controlpersist_startup(proc, startup_job, r == 1);
+	cleanup = w32_finish_controlpersist_startup(proc, startup_job, r == 1);
 	w32_close_handle(ready_event);
 	w32_close_handle(proc);
-	if (r == -1)
+	if (cleanup == -1)
 		fatal("could not clean up persistent master startup");
+	if (r != 1 && r != 2)
+		fatal("persistent control master failed during startup");
+	if (r == 2 && options.control_master == SSHCTL_MASTER_YES)
+		return 0;
+	options.control_master = SSHCTL_MASTER_NO;
+	if (r == 1)
+		clear_forwardings(&options);
 	/* A competing startup may have won the bind even if our child failed. */
 	if ((sock = muxclient(options.control_path)) >= 0) {
 		ssh_packet_set_connection(ssh, sock, sock);
 		ssh_packet_set_mux(ssh);
 		return 1;
 	}
-	return 0;
+	if (r == 2)
+		return 0;
+	fatal("could not attach to persistent control master");
 }
 #endif /* WINDOWS */
 
@@ -2037,13 +2071,32 @@ fork_postauth(void)
 		error_f("stdfd_devnull failed");
 }
 
+#ifdef WINDOWS
+/* Publish once configured forwards have replied and LocalCommand has run. */
 static void
-forwarding_success(void)
+controlpersist_ready(struct ssh *ssh)
+{
+	muxserver_listen(ssh);
+	if (muxserver_sock == -1)
+		cleanup_exit(254); /* competing listener; parent may reuse it */
+	if (stdfd_devnull(1, 1, 1) == -1)
+		fatal_f("stdfd_devnull failed");
+	w32_detach_console();
+	w32_signal_controlpersist_ready();
+}
+#endif
+
+static void
+forwarding_success(struct ssh *ssh)
 {
 	if (forward_confirms_pending == -1)
 		return;
 	if (--forward_confirms_pending == 0) {
 		debug_f("all expected forwarding replies received");
+#ifdef WINDOWS
+		if (w32_is_controlpersist_master())
+			controlpersist_ready(ssh);
+#endif
 		if (options.fork_after_authentication)
 			fork_postauth();
 	} else {
@@ -2121,8 +2174,19 @@ ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 				logit("Warning: remote port forwarding failed "
 				    "for listen port %d", rfwd->listen_port);
 		}
+#ifdef WINDOWS
+		if (w32_is_controlpersist_master()) {
+			if (rfwd->listen_port != 0)
+				channel_update_permission(ssh, rfwd->handle, -1);
+			free(rfwd->listen_host);
+			free(rfwd->listen_path);
+			free(rfwd->connect_host);
+			free(rfwd->connect_path);
+			memset(rfwd, 0, sizeof(*rfwd));
+		}
+#endif
 	}
-	forwarding_success();
+	forwarding_success(ssh);
 }
 
 static void
@@ -2149,7 +2213,7 @@ ssh_tun_confirm(struct ssh *ssh, int id, int success, void *arg)
 	}
 
 	debug_f("tunnel forward established, id=%d", id);
-	forwarding_success();
+	forwarding_success(ssh);
 }
 
 static void
@@ -2221,7 +2285,11 @@ ssh_init_forwarding(struct ssh *ssh, char **ifname)
 	    options.permitted_remote_opens,
 	    options.num_permitted_remote_opens);
 
-	if (options.exit_on_forward_failure)
+	if (options.exit_on_forward_failure
+#ifdef WINDOWS
+	    || w32_is_controlpersist_master()
+#endif
+	    )
 		forward_confirms_pending = 0; /* track pending requests */
 	/* Initiate local TCP/IP port forwardings. */
 	for (i = 0; i < options.num_local_forwards; i++) {
@@ -2407,30 +2475,14 @@ ssh_session2(struct ssh *ssh, const struct ssh_conn_info *cinfo)
 	}
 
 	/* Start listening for multiplex clients */
-	if (!ssh_packet_get_mux(ssh))
+	if (!ssh_packet_get_mux(ssh)
+#ifdef WINDOWS
+	    && !w32_is_controlpersist_master()
+#endif
+	    )
 		muxserver_listen(ssh);
 
-#ifdef WINDOWS
-	/*
-	 * A persistent master spawned by ssh_controlpersist_spawn() shares the
-	 * console with the foreground process so it can prompt for auth. Now
-	 * that authentication is done and the control socket is up, signal
-	 * readiness to the waiting foreground client and detach from the
-	 * console so we survive the terminal and don't contend with that
-	 * client. The idle timeout (set_control_persist_exit_time) then
-	 * governs our lifetime. Windows has no fork(), so the POSIX
-	 * backgrounding below does not apply.
-	 */
-	if (w32_is_controlpersist_master()) {
-		if (muxserver_sock == -1)
-			fatal("persistent master could not establish its control socket");
-		/* Drop startup-only diagnostics before publishing readiness. */
-		if (stdfd_devnull(1, 1, 1) == -1)
-			fatal_f("stdfd_devnull failed");
-		w32_detach_console();
-		w32_signal_controlpersist_ready();
-	}
-#else
+#ifndef WINDOWS
 	/*
 	 * If we are in control persist mode and have a working mux listen
 	 * socket, then prepare to background ourselves and have a foreground
@@ -2481,6 +2533,11 @@ ssh_session2(struct ssh *ssh, const struct ssh_conn_info *cinfo)
 	if (options.local_command != NULL &&
 	    options.permit_local_command)
 		ssh_local_cmd(options.local_command);
+
+#ifdef WINDOWS
+	if (w32_is_controlpersist_master() && forward_confirms_pending == 0)
+		controlpersist_ready(ssh);
+#endif
 
 	/*
 	 * stdout is now owned by the session channel; clobber it here

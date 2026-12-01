@@ -25,6 +25,17 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
         $sshExe = (Get-Command ssh).Source
         $script:masterProc = $null
 
+        function Start-MuxClient
+        {
+            param([string]$FilePath, [string[]]$ArgumentList,
+                [string]$RedirectStandardInput, [string]$RedirectStandardOutput,
+                [string]$RedirectStandardError)
+            $client = Start-Process @PSBoundParameters -WindowStyle Hidden -PassThru
+            # Windows PowerShell needs an open process handle to retain ExitCode.
+            $null = $client.Handle
+            return $client
+        }
+
         function Wait-MuxClient
         {
             param($Process, [int]$Timeout = 30000)
@@ -217,9 +228,9 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
         # process (which authenticates itself) and connects to it as a client.
         It "$tC.$tI - first connection auto-starts a persistent master" -skip:$skip {
             # Start-Process (own console) so the spawned master does not block us
-            $p = Start-Process -FilePath $sshExe `
+            $p = Start-MuxClient -FilePath $sshExe `
                 -ArgumentList ($cpOpts + @("-v", "test_target", "echo cp-first")) `
-                -WindowStyle Hidden -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -PassThru
+                -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
             Wait-MuxClient $p
             $stdoutFile | Should Contain "cp-first"
             Assert-MuxSession $stderrFile
@@ -229,9 +240,9 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
         }
 
         It "$tC.$tI - subsequent connection reuses the persistent master" -skip:$skip {
-            $p = Start-Process -FilePath $sshExe `
+            $p = Start-MuxClient -FilePath $sshExe `
                 -ArgumentList @("-v", "-o", "ControlPath=`"$cpPath`"", "test_target", "echo cp-reuse") `
-                -WindowStyle Hidden -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -PassThru
+                -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
             Wait-MuxClient $p 20000
             $stdoutFile | Should Contain "cp-reuse"
             Assert-MuxSession $stderrFile
@@ -286,17 +297,17 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             try {
                 # sftp/scp force ControlMaster=no on every platform. Exercise
                 # explicit ssh -s startup, then the utilities' reuse path.
-                $p = Start-Process -FilePath $sshExe `
+                $p = Start-MuxClient -FilePath $sshExe `
                     -ArgumentList @("-v", "-oControlMaster=auto", "-oControlPersist=30", `
                         "-S", "`"$controlPath`"", "-s", "test_target", "sftp") `
-                    -WindowStyle Hidden -RedirectStandardInput $inputFile `
-                    -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -PassThru
+                    -RedirectStandardInput $inputFile `
+                    -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
                 Wait-MuxClient $p
                 Assert-MuxSession $stderrFile
-                $p = Start-Process -FilePath (Join-Path (Split-Path $sshExe) "sftp.exe") `
+                $p = Start-MuxClient -FilePath (Join-Path (Split-Path $sshExe) "sftp.exe") `
                     -ArgumentList @("-v", "-b", "`"$batch`"", "-oControlMaster=auto", `
                         "-oControlPersist=30", "-oControlPath=`"$controlPath`"", "test_target") `
-                    -WindowStyle Hidden -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -PassThru
+                    -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
                 Wait-MuxClient $p
                 Assert-MuxSession $stderrFile
                 ssh -S $controlPath -O check test_target 2>$null
@@ -311,6 +322,123 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             }
         }
 
+        It "$tC.$tI - explicit persistent master runs LocalCommand once and hides passenger arguments" -skip:$skip {
+            $marker = "mux-argv-$PID"
+            try {
+                $result = ssh -M -o ControlPersist=30 -o "PermitLocalCommand yes" -o "LocalCommand echo hook-ran" -S $controlPath test_target echo $marker
+                $LASTEXITCODE | Should Be 0
+                @($result | Where-Object { $_ -eq "hook-ran" }).Count | Should Be 1
+                @($result | Where-Object { $_ -eq $marker }).Count | Should Be 1
+                $check = (ssh -S $controlPath -O check test_target 2>&1 | Out-String)
+                $LASTEXITCODE | Should Be 0
+                $check | Should Match 'pid=(\d+)'
+                $masterId = [int][regex]::Match($check, 'pid=(\d+)').Groups[1].Value
+                $master = Get-CimInstance Win32_Process -Filter "ProcessId=$masterId"
+                $master.CommandLine | Should Match 'ssh(\.exe)?'
+                $master.CommandLine | Should Not Match $marker
+            } finally {
+                ssh -S $controlPath -O exit test_target 2>$null
+            }
+        }
+
+        It "$tC.$tI - forwarding-only startup opens no remote session" -skip:$skip {
+            try {
+                $argsN = @("-v", "-n", "-N", "-oControlMaster=auto", "-oControlPersist=30", "-S", ('"{0}"' -f $controlPath), "test_target")
+                $p = Start-MuxClient $sshExe -ArgumentList $argsN -RedirectStandardError $stderrFile
+                Wait-MuxClient $p
+                $stderrFile | Should Not Contain "master session id"
+                ssh -S $controlPath -O check test_target 2>$null
+                $LASTEXITCODE | Should Be 0
+            } finally {
+                ssh -S $controlPath -O exit test_target 2>$null
+            }
+        }
+
+        It "$tC.$tI - a child that resolves autoask refuses unattended startup" -skip:$skip {
+            Push-Location $testDir
+            try {
+                @('@echo off', 'if exist mux-policy-seen exit /b 0', 'echo first>mux-policy-seen', 'exit /b 1') | Set-Content mux-policy.cmd -Encoding ASCII
+                @('Match exec "mux-policy.cmd"', ' ControlMaster autoask', 'Host *', ' ControlMaster auto', ' ControlPersist 30') | Set-Content mux-policy.conf -Encoding ASCII
+                Remove-Item -LiteralPath mux-policy-seen -ErrorAction SilentlyContinue
+                ssh -F mux-policy.conf -p $port -oBatchMode=yes -S $controlPath 127.0.0.1 echo unexpected 2>$stderrFile
+                $LASTEXITCODE | Should Be 255
+                $stderrFile | Should Contain "configuration changed during startup"
+            } finally {
+                Remove-Item -LiteralPath mux-policy.cmd,mux-policy.conf,mux-policy-seen -ErrorAction SilentlyContinue
+                Pop-Location
+            }
+        }
+
+        It "$tC.$tI - a supplied stdio transport stays in the foreground client" -skip:$skip {
+            $empty = Join-Path $testDir "empty-transport"
+            [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
+            try {
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                $opts = @("-v", "-oProxyCommand=-", "-oControlMaster=auto", "-oControlPersist=5", "-S", ('"{0}"' -f $controlPath), "test_target")
+                $p = Start-MuxClient $sshExe -ArgumentList $opts -RedirectStandardInput $empty -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+                $p.WaitForExit(5000) | Should Be $true
+                $p.ExitCode | Should Be 255
+                $stdoutFile | Should Contain "^SSH-2.0-"
+                $stderrFile | Should Not Contain "starting persistent mux master"
+            } finally {
+                if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+                Stop-MuxMaster
+                Remove-Item -LiteralPath $empty -ErrorAction SilentlyContinue
+            }
+        }
+
+        It "$tC.$tI - host-key refusal ends startup without a second attempt" -skip:$skip {
+            $opts = @("-oControlMaster=auto", "-oControlPersist=5", "-oStrictHostKeyChecking=yes",
+                "-oUserKnownHostsFile=NUL", "-oGlobalKnownHostsFile=NUL", "-oVerifyHostKeyDNS=no", "-oBatchMode=yes")
+            ssh @opts -S $controlPath test_target echo unexpected 2>$stderrFile
+            $LASTEXITCODE | Should Be 255
+            @(Select-String -Path $stderrFile -Pattern 'Host key verification failed').Count | Should Be 1
+        }
+
+        It "$tC.$tI - remote forwarding refusal is visible before startup completes" -skip:$skip {
+            $busy = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+            try {
+                $busy.Server.ExclusiveAddressUse = $true
+                $busy.Start()
+                $forward = "127.0.0.1:$($busy.LocalEndpoint.Port):127.0.0.1:22"
+                $opts = @("-oControlMaster=auto", "-oControlPersist=30", "-S", $controlPath, "-R", $forward)
+                ssh @opts -oExitOnForwardFailure=yes test_target echo unexpected 2>$stderrFile
+                $LASTEXITCODE | Should Be 255
+                $stderrFile | Should Contain "remote port forwarding failed"
+                ssh @opts -oExitOnForwardFailure=no test_target echo session-ok 2>$stderrFile | Set-Content $stdoutFile
+                $LASTEXITCODE | Should Be 0
+                $stderrFile | Should Contain "remote port forwarding failed"
+                $stdoutFile | Should Contain "session-ok"
+            } finally {
+                $busy.Stop()
+                ssh -S $controlPath -O exit test_target 2>$null
+            }
+        }
+
+        It "$tC.$tI - persistent proxy releases captured stderr at passenger exit" -skip:$skip {
+            $si = New-Object System.Diagnostics.ProcessStartInfo
+            $si.FileName = $sshExe
+            $si.Arguments = '-oControlMaster=auto -oControlPersist=30 -S "{0}" -o "ProxyCommand=ssh -S none -W [%h]:%p test_target" test_target echo proxy-ok' -f $controlPath
+            $si.UseShellExecute = $false
+            $si.CreateNoWindow = $true
+            $si.RedirectStandardError = $true
+            $si.RedirectStandardOutput = $true
+            $p = [System.Diagnostics.Process]::Start($si)
+            try {
+                $stdout = $p.StandardOutput.ReadToEndAsync()
+                $stderr = $p.StandardError.ReadToEndAsync()
+                Wait-MuxClient $p
+                $stdout.Wait(3000) | Should Be $true
+                $stdout.Result.Trim() | Should Be "proxy-ok"
+                $stderr.Wait(3000) | Should Be $true
+                ssh -S $controlPath -O check test_target 2>$null
+                $LASTEXITCODE | Should Be 0
+            } finally {
+                ssh -S $controlPath -O exit test_target 2>$null
+                $p.Dispose()
+            }
+        }
+
         It "$tC.$tI - stdio forwarding exits after the remote endpoint closes" -skip:$skip {
             $inputFile = Join-Path $testDir "mux-stdio-input"
             "mux-stdio-eof" | Set-Content $inputFile -Encoding ASCII
@@ -320,11 +448,11 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             try {
                 $listener.Start()
                 $accept = $listener.AcceptTcpClientAsync()
-                $p = Start-Process -FilePath $sshExe `
+                $p = Start-MuxClient -FilePath $sshExe `
                     -ArgumentList @("-v", "-oControlMaster=auto", "-oControlPersist=30", `
                         "-S", "`"$controlPath`"", "-W", "127.0.0.1:$($listener.LocalEndpoint.Port)", "test_target") `
-                    -WindowStyle Hidden -RedirectStandardInput $inputFile `
-                    -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -PassThru
+                    -RedirectStandardInput $inputFile `
+                    -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
                 $accept.Wait(10000) | Should Be $true
                 $client = $accept.Result
                 $stream = $client.GetStream()
