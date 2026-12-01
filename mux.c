@@ -101,6 +101,8 @@ static u_int muxserver_pid = 0;
 #ifdef WINDOWS
 /* master advertised MUX_EXT_TTY_RELAY in its hello */
 static int muxclient_tty_relay = 0;
+static int muxclient_fd_offer;
+static int muxclient_size_sent;
 #endif
 
 static Channel *mux_listener_channel = NULL;
@@ -142,6 +144,12 @@ struct mux_master_state {
  * for future versioning.
  */
 #define MUX_EXT_TTY_RELAY	"tty-relay@win32.openssh.com"
+
+#ifdef WINDOWS
+#define MUX_EXT_FD_OFFER "fd-offer@win32.openssh.com"
+#define MUX_OFFER_PREFIX "\\\\.\\pipe\\openssh-fd-offer-"
+#define MUX_OFFER_LEN 32
+#endif
 
 /* type codes for MUX_C_OPEN_FWD and MUX_C_CLOSE_FWD */
 #define MUX_FWD_LOCAL   1
@@ -349,11 +357,74 @@ reply_error(struct sshbuf *reply, u_int type, u_int rid, const char *msg)
 		fatal_fr(r, "reply");
 }
 
+#ifdef WINDOWS
+/* Only the suffix is supplied on the wire. Connecting to a different named
+ * pipe service or a remote pipe must never be possible through this field. */
+static int
+mux_open_fd_offer(const u_char *suffix, size_t len, int control)
+{
+	struct sockaddr_un addr = { 0 };
+	int fd = -1;
+
+	if (len != MUX_OFFER_LEN)
+		return -1;
+	for (size_t i = 0; i < len; i++)
+		if (!((suffix[i] >= '0' && suffix[i] <= '9') ||
+		    (suffix[i] >= 'a' && suffix[i] <= 'f')))
+			return -1;
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s%.*s", MUX_OFFER_PREFIX, (int)len, (const char *)suffix);
+	if ((fd = w32_mux_socket(1000)) != -1) {
+		if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1 ||
+		    w32_mux_same_peer(control, fd) == -1) {
+			close(fd);
+			fd = -1;
+		} else
+			set_nonblock(fd);
+	}
+	return fd;
+}
+#endif
+
+/* POSIX receives descriptor rights on the control socket. Windows pulls
+ * handles from its pinned peer only after verifying a separate offer. */
+static int
+mux_receive_fds(int control, const u_char *offer, size_t len, int *fds, size_t n)
+{
+	size_t i;
+#ifdef WINDOWS
+	int fd = mux_open_fd_offer(offer, len, control);
+	if (fd == -1)
+		return -1;
+#endif
+
+	for (i = 0; i < n; i++) {
+#ifdef WINDOWS
+		fds[i] = w32_mux_recv_fd(fd, control);
+#else
+		fds[i] = mm_receive_fd(control);
+#endif
+		if (fds[i] == -1)
+			break;
+	}
+#ifdef WINDOWS
+	close(fd);
+#endif
+	if (i == n)
+		return 0;
+	error_f("failed to receive descriptor %zu", i);
+	while (i > 0)
+		close(fds[--i]);
+	return -1;
+}
+
 static int
 mux_master_process_new_session(struct ssh *ssh, u_int rid,
     Channel *c, struct sshbuf *m, struct sshbuf *reply)
 {
 	Channel *nc;
+	const u_char *offer;
+	size_t offer_len;
 	struct mux_session_confirm_ctx *cctx;
 	char *cmd, *cp;
 	u_int i, j, env_len, escape_char, window, packetmax;
@@ -366,7 +437,7 @@ mux_master_process_new_session(struct ssh *ssh, u_int rid,
 	cmd = NULL;
 	cctx->env = NULL;
 	env_len = 0;
-	if ((r = sshbuf_skip_string(m)) != 0 || /* reserved */
+	if ((r = sshbuf_get_string_direct(m, &offer, &offer_len)) != 0 ||
 	    (r = sshbuf_get_u32(m, &cctx->want_tty)) != 0 ||
 	    (r = sshbuf_get_u32(m, &cctx->want_x_fwd)) != 0 ||
 	    (r = sshbuf_get_u32(m, &cctx->want_agent_fwd)) != 0 ||
@@ -416,22 +487,16 @@ mux_master_process_new_session(struct ssh *ssh, u_int rid,
 	free(cmd);
 	cmd = NULL;
 
-	/* Gather fds from client */
-	for(i = 0; i < 3; i++) {
-		if ((new_fd[i] = mm_receive_fd(c->sock)) == -1) {
-			error_f("failed to receive fd %d from client", i);
-			for (j = 0; j < i; j++)
-				close(new_fd[j]);
-			for (j = 0; j < env_len; j++)
-				free(cctx->env[j]);
-			free(cctx->env);
-			free(cctx->term);
-			sshbuf_free(cctx->cmd);
-			free(cctx);
-			reply_error(reply, MUX_S_FAILURE, rid,
-			    "did not receive file descriptors");
-			return -1;
-		}
+	if (mux_receive_fds(c->sock, offer, offer_len, new_fd, 3) == -1) {
+		for (j = 0; j < env_len; j++)
+			free(cctx->env[j]);
+		free(cctx->env);
+		free(cctx->term);
+		sshbuf_free(cctx->cmd);
+		free(cctx);
+		reply_error(reply, MUX_S_FAILURE, rid,
+		    "did not receive file descriptors");
+		return -1;
 	}
 
 	debug3_f("got fds stdin %d, stdout %d, stderr %d",
@@ -1076,12 +1141,14 @@ mux_master_process_stdio_fwd(struct ssh *ssh, u_int rid,
     Channel *c, struct sshbuf *m, struct sshbuf *reply)
 {
 	Channel *nc;
+	const u_char *offer;
+	size_t offer_len;
 	char *chost = NULL;
-	u_int _cport, i, j;
+	u_int _cport;
 	int ok = 0, cport, r, new_fd[2];
 	struct mux_stdio_confirm_ctx *cctx;
 
-	if ((r = sshbuf_skip_string(m)) != 0 || /* reserved */
+	if ((r = sshbuf_get_string_direct(m, &offer, &offer_len)) != 0 ||
 	    (r = sshbuf_get_cstring(m, &chost, NULL)) != 0 ||
 	    (r = sshbuf_get_u32(m, &_cport)) != 0) {
 		free(chost);
@@ -1100,19 +1167,13 @@ mux_master_process_stdio_fwd(struct ssh *ssh, u_int rid,
 
 	debug2_f("channel %d: stdio fwd to %s:%d", c->self, chost, cport);
 
-	/* Gather fds from client */
-	for(i = 0; i < 2; i++) {
-		if ((new_fd[i] = mm_receive_fd(c->sock)) == -1) {
-			error_f("failed to receive fd %d from client", i);
-			for (j = 0; j < i; j++)
-				close(new_fd[j]);
-			free(chost);
+	if (mux_receive_fds(c->sock, offer, offer_len, new_fd, 2) == -1) {
+		free(chost);
 
-			/* prepare reply */
-			reply_error(reply, MUX_S_FAILURE, rid,
-			    "did not receive file descriptors");
-			return -1;
-		}
+		/* prepare reply */
+		reply_error(reply, MUX_S_FAILURE, rid,
+		    "did not receive file descriptors");
+		return -1;
 	}
 
 	debug3_f("got fds stdin %d, stdout %d", new_fd[0], new_fd[1]);
@@ -1299,7 +1360,9 @@ mux_master_read_cb(struct ssh *ssh, Channel *c)
 			fatal_fr(r, "put info extension");
 #ifdef WINDOWS
 		/* advertise tty session support (client-side console relay) */
-		if ((r = sshbuf_put_cstring(out, MUX_EXT_TTY_RELAY)) != 0 ||
+		if ((r = sshbuf_put_cstring(out, MUX_EXT_FD_OFFER)) != 0 ||
+		    (r = sshbuf_put_string(out, NULL, 0)) != 0 ||
+		    (r = sshbuf_put_cstring(out, MUX_EXT_TTY_RELAY)) != 0 ||
 		    (r = sshbuf_put_string(out, NULL, 0)) != 0)
 			fatal_fr(r, "reply extension");
 #endif
@@ -1426,7 +1489,7 @@ muxserver_listen(struct ssh *ssh)
 	 * creation is atomic (FILE_FLAG_FIRST_PIPE_INSTANCE) and reports
 	 * EADDRINUSE if the name is owned by another process.
 	 */
-	muxserver_sock = unix_listener(options.control_path, 64, 0);
+	muxserver_sock = w32_mux_listener(options.control_path);
 	if (muxserver_sock < 0) {
 		oerrno = errno;
 		if (oerrno == EINVAL || oerrno == EADDRINUSE) {
@@ -1830,7 +1893,6 @@ static void
 mux_client_send_winsize(int fd)
 {
 	static struct winsize last_ws;
-	static int size_sent;
 	struct sshbuf *m;
 	struct winsize ws;
 	int r;
@@ -1838,7 +1900,7 @@ mux_client_send_winsize(int fd)
 	if ((!isatty(STDIN_FILENO) && !isatty(STDOUT_FILENO) &&
 	    !isatty(STDERR_FILENO)) || w32_get_console_winsize(&ws) == -1)
 		return;
-	if (size_sent && memcmp(&ws, &last_ws, sizeof(ws)) == 0)
+	if (muxclient_size_sent && memcmp(&ws, &last_ws, sizeof(ws)) == 0)
 		return;
 	if ((m = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new");
@@ -1854,7 +1916,7 @@ mux_client_send_winsize(int fd)
 		debug_f("write winsize: %s", strerror(errno));
 	else {
 		last_ws = ws;
-		size_sent = 1;
+		muxclient_size_sent = 1;
 	}
 	sshbuf_free(m);
 }
@@ -1891,7 +1953,7 @@ mux_relay_prepare(struct mux_relay *r, int nfds, int passed_fd[3])
 			mux_relay_close_all(r);
 			return -1;
 		}
-		if (pipe(p) == -1) {
+		if (w32_mux_pipe(p) == -1) {
 			error_f("pipe: %s", strerror(errno));
 			mux_relay_close_all(r);
 			return -1;
@@ -2209,6 +2271,11 @@ mux_client_hello_exchange(int fd, int timeout_ms)
 			goto out;
 		}
 #ifdef WINDOWS
+		if (strcmp(name, MUX_EXT_FD_OFFER) == 0) {
+			muxclient_fd_offer = 1;
+			free(name);
+			continue;
+		}
 		if (strcmp(name, MUX_EXT_TTY_RELAY) == 0) {
 			debug2("master supports tty sessions over mux");
 			muxclient_tty_relay = 1;
@@ -2510,6 +2577,39 @@ mux_client_forwards(int fd, int cancel_flag)
 	return ret;
 }
 
+#ifdef WINDOWS
+/* Send handle values only over a fresh endpoint created by their owner.
+ * A delegated control handle alone cannot name handles in its original owner. */
+static int
+mux_create_fd_offer(char suffix[MUX_OFFER_LEN + 1])
+{
+	char path[sizeof(MUX_OFFER_PREFIX) + MUX_OFFER_LEN];
+
+	for (int i = 0; i < MUX_OFFER_LEN; i += 8)
+		snprintf(suffix + i, 9, "%08x", arc4random());
+	snprintf(path, sizeof(path), "%s%s", MUX_OFFER_PREFIX, suffix);
+	return w32_mux_listener(path);
+}
+
+static void
+mux_send_fds(int control, int listener, const int *fds, int count)
+{
+	struct pollfd pfd[2] = { { listener, POLLIN, 0 }, { control, POLLIN, 0 } };
+	int fd;
+
+	if (poll(pfd, 2, 15000) <= 0 || !(pfd[0].revents & POLLIN) ||
+	    (fd = accept(listener, NULL, NULL)) == -1 ||
+	    w32_mux_same_peer(control, fd) == -1)
+		fatal_f("descriptor offer was not accepted by the master");
+	close(listener);
+	set_nonblock(fd);
+	for (int i = 0; i < count; i++)
+		if (mm_send_fd(fd, fds[i]) == -1)
+			fatal_f("send fd failed");
+	close(fd);
+}
+#endif
+
 static int
 mux_client_request_session(int fd)
 {
@@ -2521,7 +2621,8 @@ mux_client_request_session(int fd)
 	int r, rawmode = 0;
 #ifdef WINDOWS
 	struct mux_relay relay;
-	int passed_fd[3];
+	int passed_fd[3], listener;
+	char suffix[MUX_OFFER_LEN + 1];
 #endif
 
 	debug3_f("entering");
@@ -2559,11 +2660,19 @@ mux_client_request_session(int fd)
 		mux_client_send_winsize(fd);
 #endif
 
+#ifdef WINDOWS
+	if ((listener = mux_create_fd_offer(suffix)) == -1)
+		fatal_f("could not create descriptor offer: %s", strerror(errno));
+#endif
 	if ((m = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new");
 	if ((r = sshbuf_put_u32(m, MUX_C_NEW_SESSION)) != 0 ||
 	    (r = sshbuf_put_u32(m, muxclient_request_id)) != 0 ||
+#ifdef WINDOWS
+	    (r = sshbuf_put_cstring(m, suffix)) != 0 ||
+#else
 	    (r = sshbuf_put_string(m, NULL, 0)) != 0 || /* reserved */
+#endif
 	    (r = sshbuf_put_u32(m, tty_flag)) != 0 ||
 	    (r = sshbuf_put_u32(m, options.forward_x11)) != 0 ||
 	    (r = sshbuf_put_u32(m, options.forward_agent)) != 0 ||
@@ -2592,11 +2701,7 @@ mux_client_request_session(int fd)
 
 	/* Send the stdio file descriptors */
 #ifdef WINDOWS
-	/* console fds were substituted with relay pipe ends */
-	if (mm_send_fd(fd, passed_fd[0]) == -1 ||
-	    mm_send_fd(fd, passed_fd[1]) == -1 ||
-	    mm_send_fd(fd, passed_fd[2]) == -1)
-		fatal_f("send fds failed");
+	mux_send_fds(fd, listener, passed_fd, 3);
 #else
 	if (mm_send_fd(fd, STDIN_FILENO) == -1 ||
 	    mm_send_fd(fd, STDOUT_FILENO) == -1 ||
@@ -2812,7 +2917,8 @@ mux_client_request_stdio_fwd(int fd)
 	int r;
 #ifdef WINDOWS
 	struct mux_relay relay;
-	int passed_fd[3];
+	int passed_fd[3], listener;
+	char suffix[MUX_OFFER_LEN + 1];
 #endif
 
 	debug3_f("entering");
@@ -2835,11 +2941,19 @@ mux_client_request_stdio_fwd(int fd)
 	}
 #endif
 
+#ifdef WINDOWS
+	if ((listener = mux_create_fd_offer(suffix)) == -1)
+		fatal_f("could not create descriptor offer: %s", strerror(errno));
+#endif
 	if ((m = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new");
 	if ((r = sshbuf_put_u32(m, MUX_C_NEW_STDIO_FWD)) != 0 ||
 	    (r = sshbuf_put_u32(m, muxclient_request_id)) != 0 ||
+#ifdef WINDOWS
+	    (r = sshbuf_put_cstring(m, suffix)) != 0 ||
+#else
 	    (r = sshbuf_put_string(m, NULL, 0)) != 0 || /* reserved */
+#endif
 	    (r = sshbuf_put_cstring(m, options.stdio_forward_host)) != 0 ||
 	    (r = sshbuf_put_u32(m, options.stdio_forward_port)) != 0)
 		fatal_fr(r, "request");
@@ -2849,9 +2963,7 @@ mux_client_request_stdio_fwd(int fd)
 
 	/* Send the stdio file descriptors */
 #ifdef WINDOWS
-	if (mm_send_fd(fd, passed_fd[0]) == -1 ||
-	    mm_send_fd(fd, passed_fd[1]) == -1)
-		fatal_f("send fds failed");
+	mux_send_fds(fd, listener, passed_fd, 2);
 #else
 	if (mm_send_fd(fd, STDIN_FILENO) == -1 ||
 	    mm_send_fd(fd, STDOUT_FILENO) == -1)
@@ -3032,7 +3144,13 @@ muxclient(const char *path)
 		fatal("ControlPath too long ('%s' >= %u bytes)", path,
 		    (unsigned int)sizeof(addr.sun_path));
 
-	if ((sock = socket(PF_UNIX, SOCK_STREAM, 0)) == -1)
+#ifdef WINDOWS
+	sock = w32_mux_socket(timeout > 0 && timeout < INT_MAX / 1000 ?
+	    timeout * 1000 : 1000);
+#else
+	sock = socket(PF_UNIX, SOCK_STREAM, 0);
+#endif
+	if (sock == -1)
 		fatal_f("socket(): %s", strerror(errno));
 
 	if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
@@ -3073,6 +3191,9 @@ muxclient(const char *path)
 	if (timeout > 0 && timeout < INT_MAX / 1000)
 		timeout_ms = timeout * 1000;
 
+#ifdef WINDOWS
+	muxclient_fd_offer = muxclient_tty_relay = muxclient_size_sent = 0;
+#endif
 	if (mux_client_hello_exchange(sock, timeout_ms) != 0) {
 		error_f("master hello exchange failed");
 		close(sock);
@@ -3085,6 +3206,11 @@ muxclient(const char *path)
 	 * master that understands MUX_C_WINSIZE. Fall back to a separate
 	 * connection when talking to a master that doesn't advertise it.
 	 */
+	if (!muxclient_fd_offer && (muxclient_command == SSHMUX_COMMAND_STDIO_FWD ||
+	    (muxclient_command == SSHMUX_COMMAND_OPEN && options.session_type != SESSION_TYPE_NONE))) {
+		close(sock);
+		return -1;
+	}
 	if (muxclient_command == SSHMUX_COMMAND_OPEN && tty_flag &&
 	    !muxclient_tty_relay) {
 		debug("master does not support tty sessions over multiplexed "

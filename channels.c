@@ -2529,6 +2529,12 @@ channel_post_mux_client_read(struct ssh *ssh, Channel *c)
 	}
 	if (read_mux(ssh, c, need + 4) < need + 4) /* read body */
 		return;
+#ifdef WINDOWS
+	if (w32_mux_check_writer(c->sock) == -1) {
+		chan_mark_dead(ssh, c);
+		return;
+	}
+#endif
 	if (c->mux_rcb(ssh, c) != 0) {
 		debug("channel %d: mux_rcb failed", c->self);
 		chan_mark_dead(ssh, c);

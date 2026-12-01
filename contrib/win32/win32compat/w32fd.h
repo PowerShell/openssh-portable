@@ -93,6 +93,9 @@ struct w32_io {
 	/*index at which this object is stored in fd_table*/
 	int table_index;
 	enum w32_io_type type;		/*hanldle type*/
+	HANDLE mux_peer;		/* pinned until this endpoint closes */
+	DWORD mux_timeout_ms;		/* nonzero only for mux endpoints */
+	LONG closing;			/* synchronous reader cancellation */
 	DWORD fd_flags;			/*fd flags from POSIX*/
 	DWORD fd_status_flags;		/*fd status flags from POSIX*/
 
@@ -155,7 +158,7 @@ int socketio_close(struct w32_io* pio);
 BOOL fileio_is_io_available(struct w32_io* pio, BOOL rd);
 void fileio_on_select(struct w32_io* pio, BOOL rd);
 int fileio_close(struct w32_io* pio);
-int fileio_pipe(struct w32_io* pio[2], int);
+int fileio_pipe(struct w32_io* pio[2], int, BOOL);
 struct w32_io* fileio_afunix_socket();
 int fileio_afunix_bind(struct w32_io* pio, const char* sun_path);
 int fileio_afunix_listen(struct w32_io* pio, int backlog);

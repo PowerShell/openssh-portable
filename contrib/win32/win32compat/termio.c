@@ -78,7 +78,7 @@ ReadThread(_In_ LPVOID lpParameter)
 	memset(&pio->sync_read_status, 0, sizeof(pio->sync_read_status));
 	if (FILETYPE(pio) == FILE_TYPE_CHAR) {
 		if (in_raw_mode) {
-			while (nBytesReturned == 0) {
+			while (nBytesReturned == 0 && !InterlockedCompareExchange(&pio->closing, 0, 0)) {
 				nBytesReturned = ReadConsoleForTermEmul(WINHANDLE(pio),
 					pio->read_details.buf, pio->read_details.buf_size);
 			}
@@ -249,9 +249,9 @@ syncio_initiate_write(struct w32_io* pio, DWORD num_bytes)
 }
 
 static VOID CALLBACK
-InterruptThread(_In_ ULONG_PTR dwParam)
+WakeConsoleReader(_In_ ULONG_PTR dwParam)
 {
-	_endthreadex(0);
+	(void)dwParam; /* wake DataAvailable() */
 }
 
 /* close */
@@ -268,35 +268,29 @@ syncio_close(struct w32_io* pio)
 	* consequence that should otherwise have very little impact on practical
 	* scenarios.
 	*/
-	if (pio->write_details.pending) {
+	if (pio->write_overlapped.hEvent != NULL) {
 		WaitForSingleObject(pio->write_overlapped.hEvent, INFINITE);
 
-		/* drain queued APCs */
+		/* The completion APC normally closes the worker handle. */
 		SleepEx(0, TRUE);
+		if (pio->write_overlapped.hEvent != NULL)
+			CloseHandle(pio->write_overlapped.hEvent);
 	}
 
-	CancelIoEx(WINHANDLE(pio), NULL);
-
-	/* If io is pending, let worker threads exit. */
-	if (pio->read_details.pending) {
-		/*
-		Terminate the read thread at the below situations:
-		1. For console - the read thread is blocked by the while loop on raw mode
-		2. Function ReadFile on Win7 machine dees not return when no content to read in non-interactive mode.
-		*/
-		if (FILETYPE(pio) == FILE_TYPE_CHAR && (IsWin7OrLess() || in_raw_mode)) {
-			QueueUserAPC(InterruptThread, pio->read_overlapped.hEvent, (ULONG_PTR)NULL);
-			CancelSynchronousIo(pio->read_overlapped.hEvent);
-		}
-
-		// give the read thread some time to wind down, but don't block syncio_close
-		if (WAIT_TIMEOUT == WaitForSingleObject(pio->read_overlapped.hEvent, 1000)) {
-			debug4("read_overlapped thread timed out");
-		}
+	/* A worker may not yet have entered ReadFile when close starts. Retry
+	 * cancellation until it exits, then dispatch its completion APC. */
+	if (pio->read_overlapped.hEvent != NULL) {
+		HANDLE worker = pio->read_overlapped.hEvent;
+		InterlockedExchange(&pio->closing, 1);
+		do {
+			if (FILETYPE(pio) == FILE_TYPE_CHAR)
+				QueueUserAPC(WakeConsoleReader, worker, 0);
+			CancelSynchronousIo(worker);
+		} while (WaitForSingleObject(worker, 50) == WAIT_TIMEOUT);
+		SleepEx(0, TRUE);
+		if (pio->read_overlapped.hEvent != NULL)
+			CloseHandle(pio->read_overlapped.hEvent);
 	}
-
-	/* drain queued APCs */
-	SleepEx(0, TRUE);
 
 	/* TODO - fix this, closing Console handles is interfering with TTY/PTY rendering */
 	if (FILETYPE(pio) != FILE_TYPE_CHAR)

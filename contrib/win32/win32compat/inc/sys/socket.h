@@ -20,6 +20,12 @@
 #define EPFNOSUPPORT	        WSAEPFNOSUPPORT
 
 /*network i/o*/
+int w32_mux_pipe(int *);
+int w32_mux_socket(int);
+int w32_mux_listener(const char *);
+int w32_mux_check_writer(int);
+int w32_mux_recv_fd(int, int);
+int w32_mux_same_peer(int, int);
 int w32_socket(int domain, int type, int protocol);
 #define socket(a,b,c)		w32_socket((a), (b), (c))
 

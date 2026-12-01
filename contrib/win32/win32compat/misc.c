@@ -2401,17 +2401,8 @@ bash_to_win_path(const char *in, char *out, const size_t out_len)
 int
 getpeereid(int s, uid_t *euid, gid_t *egid)
 {
-	HANDLE h, peer;
-
-	if ((h = w32_fd_to_handle(s)) == NULL || h == INVALID_HANDLE_VALUE) {
-		errno = EBADF;
+	if (w32_mux_authenticate(s) == -1)
 		return -1;
-	}
-
-	if ((peer = w32_open_pipe_peer(h, 0)) == NULL)
-		return -1;
-	CloseHandle(peer);
-
 	*euid = geteuid();
 	*egid = getegid();
 	return 0;

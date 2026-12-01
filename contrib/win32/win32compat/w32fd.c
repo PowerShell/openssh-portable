@@ -340,6 +340,38 @@ w32_socket(int domain, int type, int protocol)
 	return min_index;
 }
 
+/* Use a separate entry point: agent and forwarding sockets retain their
+ * native pipe-name connect semantics and cannot create mux listeners. */
+int
+w32_mux_socket(int timeout_ms)
+{
+	int fd = w32_socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd != -1) {
+		fd_table.w32_ios[fd]->mux_timeout_ms = timeout_ms > 0 ? timeout_ms : 1000;
+		fd_table.w32_ios[fd]->fd_flags = FD_CLOEXEC;
+	}
+	return fd;
+}
+
+int
+w32_mux_listener(const char *path)
+{
+	int fd, saved_errno;
+	if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	if ((fd = w32_mux_socket(0)) == -1)
+		return -1;
+	if (fileio_afunix_bind(fd_table.w32_ios[fd], path) == 0 &&
+	    fileio_afunix_listen(fd_table.w32_ios[fd], 64) == 0)
+		return fd;
+	saved_errno = errno;
+	w32_close(fd);
+	errno = saved_errno;
+	return -1;
+}
+
 int
 w32_accept(int fd, struct sockaddr* addr, int* addrlen)
 {
@@ -439,6 +471,10 @@ w32_bind(int fd, const struct sockaddr *name, int namelen)
 	CHECK_FD(fd);
 	if (fd_table.w32_ios[fd]->type == NONSOCK_FD) {
 		struct sockaddr_un* addr = (struct sockaddr_un*)name;
+		if (!fd_table.w32_ios[fd]->mux_timeout_ms) {
+			errno = ENOTSUP;
+			return -1;
+		}
 		return fileio_afunix_bind(fd_table.w32_ios[fd], addr->sun_path);
 	}
 
@@ -505,7 +541,7 @@ w32_socketpair(int domain, int type, int protocol, int sv[2])
 	if (p1 == -1)
 		return -1;
 
-	if (-1 == fileio_pipe(pio, 1))
+	if (-1 == fileio_pipe(pio, 1, FALSE))
 		return -1;
 
 	pio[0]->type = NONSOCK_FD;
@@ -521,8 +557,8 @@ w32_socketpair(int domain, int type, int protocol, int sv[2])
 }
 
 
-int
-w32_pipe(int *pfds)
+static int
+make_pipe(int *pfds, BOOL private_pair)
 {
 	int read_index, write_index;
 	struct w32_io* pio[2];
@@ -539,11 +575,13 @@ w32_pipe(int *pfds)
 	if (write_index == -1)
 		return -1;
 
-	if (-1 == fileio_pipe(pio, 0))
+	if (-1 == fileio_pipe(pio, 0, private_pair))
 		return -1;
 
 	pio[0]->type = NONSOCK_FD;
 	pio[1]->type = NONSOCK_FD;
+	if (private_pair)
+		pio[0]->fd_flags = pio[1]->fd_flags = FD_CLOEXEC;
 	fd_table_set(pio[0], read_index);
 	fd_table_set(pio[1], write_index);
 	pfds[0] = read_index;
@@ -552,6 +590,18 @@ w32_pipe(int *pfds)
 		pio[0]->handle, pio[0], read_index, pio[1]->handle, pio[1], write_index);
 	
 	return 0;
+}
+
+int
+w32_pipe(int *pfds)
+{
+	return make_pipe(pfds, FALSE);
+}
+
+int
+w32_mux_pipe(int *pfds)
+{
+	return make_pipe(pfds, TRUE);
 }
 
 int
@@ -1142,59 +1192,173 @@ fdpass_token_info(HANDLE token, TOKEN_INFORMATION_CLASS info_class)
 	return info;
 }
 
-/* Mux is confined to one user and elevation/integrity level. Return an
- * authenticated process handle, held through any subsequent duplication.
- * GetNamedPipeInfo selects the opposite endpoint even for same-process tests. */
-HANDLE
-w32_open_pipe_peer(HANDLE pipe, DWORD access)
+/* A filtered token may have lost privileges or have deny-only groups
+ * without any restricting SIDs. Compare the actual grants. Tokens derived
+ * from the same logon normally preserve their group and privilege order;
+ * fail closed on a different layout. */
+static BOOL
+mux_grants_match(HANDLE peer, HANDLE self)
 {
-	HANDLE proc = NULL, tokens[2] = { NULL, NULL };
-	TOKEN_USER *users[2] = { NULL, NULL };
-	TOKEN_MANDATORY_LABEL *levels[2] = { NULL, NULL };
-	TOKEN_ELEVATION elevations[2];
-	DWORD flags, pid = 0, checked_pid = 0, len;
+	TOKEN_GROUPS *a = fdpass_token_info(peer, TokenGroups);
+	TOKEN_GROUPS *b = fdpass_token_info(self, TokenGroups);
+	TOKEN_PRIVILEGES *pa = fdpass_token_info(peer, TokenPrivileges);
+	TOKEN_PRIVILEGES *pb = fdpass_token_info(self, TokenPrivileges);
 	BOOL ok = FALSE;
-	int i;
 
-	if (!GetNamedPipeInfo(pipe, &flags, NULL, NULL, NULL) ||
-	    !(flags & PIPE_SERVER_END ? GetNamedPipeClientProcessId(pipe, &pid) :
-	    GetNamedPipeServerProcessId(pipe, &pid)) || pid == 0 ||
-	    (proc = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION,
-	    FALSE, pid)) == NULL)
+	if (!a || !b || !pa || !pb || a->GroupCount != b->GroupCount ||
+	    pa->PrivilegeCount != pb->PrivilegeCount)
 		goto done;
-	if (!(flags & PIPE_SERVER_END ?
-	    GetNamedPipeClientProcessId(pipe, &checked_pid) :
-	    GetNamedPipeServerProcessId(pipe, &checked_pid)) || checked_pid != pid ||
-	    !OpenProcessToken(proc, TOKEN_QUERY, &tokens[0]) ||
-	    !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tokens[1]))
-		goto done;
-	for (i = 0; i < 2; i++) {
-		if ((users[i] = fdpass_token_info(tokens[i], TokenUser)) == NULL ||
+	for (DWORD i = 0; i < a->GroupCount; i++)
+		if (a->Groups[i].Attributes != b->Groups[i].Attributes ||
+		    !EqualSid(a->Groups[i].Sid, b->Groups[i].Sid))
+			goto done;
+	for (DWORD i = 0; i < pa->PrivilegeCount; i++)
+		if (memcmp(&pa->Privileges[i].Luid, &pb->Privileges[i].Luid,
+		    sizeof(LUID)) != 0)
+			goto done;
+	ok = TRUE;
+done:
+	free(a);
+	free(b);
+	free(pa);
+	free(pb);
+	return ok;
+}
+
+/* Compare logon identity as well as user and UAC state. Restricting SID
+ * sets and AppContainer tokens have additional access boundaries. */
+static BOOL
+mux_token_matches(HANDLE token, HANDLE self)
+{
+	HANDLE tokens[2] = { token, self };
+	TOKEN_USER *users[2] = { NULL };
+	TOKEN_MANDATORY_LABEL *levels[2] = { NULL };
+	TOKEN_STATISTICS stats[2];
+	TOKEN_ELEVATION elevations[2];
+	DWORD len, container;
+	BOOL ok = FALSE;
+
+	for (int i = 0; i < 2; i++) {
+		if (IsTokenRestricted(tokens[i]) ||
+		    !GetTokenInformation(tokens[i], TokenIsAppContainer, &container,
+		    sizeof(container), &len) || container ||
+		    (users[i] = fdpass_token_info(tokens[i], TokenUser)) == NULL ||
 		    (levels[i] = fdpass_token_info(tokens[i], TokenIntegrityLevel)) == NULL ||
+		    !GetTokenInformation(tokens[i], TokenStatistics, &stats[i],
+		    sizeof(stats[i]), &len) ||
 		    !GetTokenInformation(tokens[i], TokenElevation, &elevations[i],
 		    sizeof(elevations[i]), &len))
 			goto done;
 	}
 	ok = EqualSid(users[0]->User.Sid, users[1]->User.Sid) &&
 	    EqualSid(levels[0]->Label.Sid, levels[1]->Label.Sid) &&
-	    elevations[0].TokenIsElevated == elevations[1].TokenIsElevated;
+	    stats[0].AuthenticationId.LowPart == stats[1].AuthenticationId.LowPart &&
+	    stats[0].AuthenticationId.HighPart == stats[1].AuthenticationId.HighPart &&
+	    elevations[0].TokenIsElevated == elevations[1].TokenIsElevated &&
+	    mux_grants_match(token, self);
 done:
-	if (!ok)
-		debug3("mux peer authentication failed: pid %lu, checked %lu, error %lu",
-		    pid, checked_pid, GetLastError());
-	for (i = 0; i < 2; i++) {
+	for (int i = 0; i < 2; i++) {
 		free(users[i]);
 		free(levels[i]);
-		if (tokens[i])
-			CloseHandle(tokens[i]);
 	}
+	return ok;
+}
+
+int
+w32_mux_authenticate(int fd)
+{
+	HANDLE proc = NULL, token = NULL, self = NULL;
+	struct w32_io *pio;
+	DWORD flags, pid, access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+	BOOL ok = FALSE;
+
+	CHECK_FD(fd);
+	pio = fd_table.w32_ios[fd];
+	if (!pio->mux_timeout_ms ||
+	    !GetNamedPipeInfo(pio->handle, &flags, NULL, NULL, NULL))
+		goto done;
+	if (pio->mux_peer != NULL)
+		return 0;
+	if (flags & PIPE_SERVER_END) {
+		access |= PROCESS_DUP_HANDLE;
+		if (!GetNamedPipeClientProcessId(pio->handle, &pid))
+			goto done;
+	} else if (!GetNamedPipeServerProcessId(pio->handle, &pid))
+		goto done;
+	if ((proc = OpenProcess(access, FALSE, pid)) == NULL ||
+	    !OpenProcessToken(proc, TOKEN_QUERY, &token) ||
+	    !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self) ||
+	    !mux_token_matches(token, self) ||
+	    WaitForSingleObject(proc, 0) != WAIT_TIMEOUT)
+		goto done;
+	pio->mux_peer = proc;
+	ok = TRUE;
+done:
+	if (self) CloseHandle(self);
+	if (token) CloseHandle(token);
 	if (!ok) {
-		if (proc)
-			CloseHandle(proc);
+		if (proc) CloseHandle(proc);
 		errno = EPERM;
-		return NULL;
+		return -1;
 	}
-	return proc;
+	return 0;
+}
+
+/* The primary token alone does not describe an impersonating pipe client.
+ * Check the effective identity after reading data, before acting on it. */
+int
+w32_mux_check_writer(int fd)
+{
+	struct w32_io *pio;
+	HANDLE token = NULL, self = NULL;
+	BOOL ok = FALSE;
+
+	CHECK_FD(fd);
+	pio = fd_table.w32_ios[fd];
+	/* This check belongs to the ssh main thread. Never replace an
+	 * existing impersonation context and then revert it to self. */
+	if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) ||
+	    GetLastError() != ERROR_NO_TOKEN)
+		goto done;
+	if (pio->mux_peer == NULL ||
+	    WaitForSingleObject(pio->mux_peer, 0) != WAIT_TIMEOUT ||
+	    !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self) ||
+	    !ImpersonateNamedPipeClient(pio->handle))
+		goto done;
+	ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
+	if (!RevertToSelf())
+		abort();
+	ok = ok && mux_token_matches(token, self);
+done:
+	if (self) CloseHandle(self);
+	if (token) CloseHandle(token);
+	if (!ok) {
+		errno = EPERM;
+		return -1;
+	}
+	return 0;
+}
+
+/* A fresh descriptor offer must come from the still-live process pinned on
+ * the control connection. Inheriting the control endpoint alone is insufficient. */
+int
+w32_mux_same_peer(int control, int offer)
+{
+	HANDLE pipe, peer;
+	DWORD flags, pid;
+
+	CHECK_FD(control);
+	CHECK_FD(offer);
+	peer = fd_table.w32_ios[control]->mux_peer;
+	pipe = fd_table.w32_ios[offer]->handle;
+	if (peer == NULL || !GetNamedPipeInfo(pipe, &flags, NULL, NULL, NULL) ||
+	    !(flags & PIPE_SERVER_END ? GetNamedPipeClientProcessId(pipe, &pid) :
+	    GetNamedPipeServerProcessId(pipe, &pid)) || pid != GetProcessId(peer) ||
+	    WaitForSingleObject(peer, 0) != WAIT_TIMEOUT) {
+		errno = EPERM;
+		return -1;
+	}
+	return 0;
 }
 
 /* read/write full buffer on possibly nonblocking fd, pumping APCs */
@@ -1260,7 +1424,7 @@ w32_fdpass_send(int sock, int fd)
 }
 
 int
-w32_fdpass_recv(int sock)
+w32_mux_recv_fd(int sock, int control)
 {
 	struct w32_fdpass_msg msg;
 	HANDLE src_proc = NULL, dup = NULL;
@@ -1287,11 +1451,11 @@ w32_fdpass_recv(int sock)
 		errno = ENOTSOCK;
 		return -1;
 	}
-	if ((src_proc = w32_open_pipe_peer(fd_table.w32_ios[sock]->handle,
-	    PROCESS_DUP_HANDLE)) == NULL)
+	if (w32_mux_same_peer(control, sock) == -1 ||
+	    (sock == control && w32_mux_check_writer(sock) == -1))
 		return -1;
+	src_proc = fd_table.w32_ios[control]->mux_peer;
 	if (GetProcessId(src_proc) != msg.pid) {
-		CloseHandle(src_proc);
 		errno = EPERM;
 		return -1;
 	}
@@ -1299,11 +1463,9 @@ w32_fdpass_recv(int sock)
 	if (!DuplicateHandle(src_proc, (HANDLE)(uintptr_t)msg.handle,
 	    GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
 		error("fdpass - DuplicateHandle failed, error: %d", GetLastError());
-		CloseHandle(src_proc);
 		errno = EPERM;
 		return -1;
 	}
-	CloseHandle(src_proc);
 	filetype = GetFileType(dup);
 	if ((filetype != FILE_TYPE_DISK && filetype != FILE_TYPE_PIPE &&
 	    filetype != FILE_TYPE_CHAR) || GetConsoleMode(dup, &mode)) {
@@ -1329,6 +1491,12 @@ w32_fdpass_recv(int sock)
 	debug3("fdpass - received handle:%p from pid:%d as fd:%d type:%d",
 	    dup, msg.pid, fd, type);
 	return fd;
+}
+
+int
+w32_fdpass_recv(int sock)
+{
+	return w32_mux_recv_fd(sock, sock);
 }
 
 int

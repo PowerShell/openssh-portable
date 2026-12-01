@@ -709,7 +709,7 @@ static int
 mux_test_bind(const char *path)
 {
 	struct sockaddr_un addr;
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = w32_mux_socket(1000);
 
 	ASSERT_INT_NE(fd, -1);
 	memset(&addr, 0, sizeof(addr));
@@ -718,6 +718,70 @@ mux_test_bind(const char *path)
 	    sizeof(addr.sun_path));
 	ASSERT_INT_EQ(bind(fd, (struct sockaddr *)&addr, sizeof(addr)), 0);
 	return fd;
+}
+
+/* A client may connect while impersonating. Its process primary token still
+ * matches the master, even if the pipe was opened under restrictions. */
+static void
+mux_restricted_writer_test(void)
+{
+	TOKEN_GROUPS *groups;
+	HANDLE token, restricted;
+	SID_AND_ATTRIBUTES limit = { 0 };
+	DWORD n = 0;
+	int listener, client, peer, connected, wrote = -1, connect_errno;
+	struct sockaddr_un addr = { 0 };
+	uid_t uid;
+	gid_t gid;
+	char byte;
+
+	TEST_START("mux rejects restricted effective pipe identity");
+	ASSERT_INT_NE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
+	    &token), 0);
+	GetTokenInformation(token, TokenGroups, NULL, 0, &n);
+	ASSERT_INT_NE(n, 0);
+	groups = malloc(n);
+	ASSERT_PTR_NE(groups, NULL);
+	ASSERT_INT_NE(GetTokenInformation(token, TokenGroups, groups, n, &n), 0);
+	for (DWORD i = 0; i < groups->GroupCount; i++)
+		if ((groups->Groups[i].Attributes & SE_GROUP_LOGON_ID) == SE_GROUP_LOGON_ID)
+			limit.Sid = groups->Groups[i].Sid;
+	/* Service logons may lack a logon SID. */
+	if (limit.Sid == NULL)
+		limit.Sid = groups->Groups[0].Sid;
+	ASSERT_INT_NE(CreateRestrictedToken(token, 0, 0, NULL, 0, NULL, 1, &limit,
+	    &restricted), 0);
+	free(groups);
+	CloseHandle(token);
+
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path),
+	    "\\\\.\\pipe\\openssh-test-restricted-%lu", GetCurrentProcessId());
+	listener = w32_mux_listener(addr.sun_path);
+	ASSERT_INT_NE(listener, -1);
+	client = w32_mux_socket(1000);
+	ASSERT_INT_NE(client, -1);
+	ASSERT_INT_NE(ImpersonateLoggedOnUser(restricted), 0);
+	connected = connect(client, (struct sockaddr *)&addr, sizeof(addr));
+	connect_errno = errno;
+	if (connected == 0)
+		wrote = write(client, "x", 1);
+	ASSERT_INT_NE(RevertToSelf(), 0);
+	CloseHandle(restricted);
+	if (connected == 0) {
+		ASSERT_INT_EQ(wrote, 1);
+		peer = accept(listener, NULL, NULL);
+		ASSERT_INT_NE(peer, -1);
+		ASSERT_INT_EQ(getpeereid(peer, &uid, &gid), 0);
+		ASSERT_INT_EQ(read(peer, &byte, 1), 1);
+		ASSERT_INT_EQ(w32_mux_check_writer(peer), -1);
+		ASSERT_INT_EQ(errno, EPERM);
+		ASSERT_INT_EQ(close(peer), 0);
+	} else
+		ASSERT_INT_EQ(connect_errno, EACCES);
+	ASSERT_INT_EQ(close(client), 0);
+	ASSERT_INT_EQ(close(listener), 0);
+	TEST_DONE();
 }
 
 static void
@@ -734,6 +798,44 @@ mux_pipe_tests(void)
 	unsigned int magic = 0x77465044, bad_pid = 0, type = 2;
 	unsigned __int64 handle = 1;
 
+	TEST_START("generic AF_UNIX sockets cannot bind mux endpoints");
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "mux-scope-%lu", GetCurrentProcessId());
+	client = socket(AF_UNIX, SOCK_STREAM, 0);
+	ASSERT_INT_NE(client, -1);
+	ASSERT_INT_EQ(bind(client, (struct sockaddr *)&addr, sizeof(addr)), -1);
+	ASSERT_INT_EQ(errno, ENOTSUP);
+	ASSERT_INT_EQ(close(client), 0);
+	TEST_DONE();
+
+	TEST_START("relay pipe endpoints are local and non-inheritable");
+	ASSERT_INT_EQ(w32_mux_pipe(p), 0);
+	for (i = 0; i < 2; i++) {
+		DWORD flags, pid;
+		HANDLE h = w32_fd_to_handle(p[i]);
+		ASSERT_INT_NE(GetHandleInformation(h, &flags), 0);
+		ASSERT_INT_EQ(flags & HANDLE_FLAG_INHERIT, 0);
+		ASSERT_INT_NE(i == 0 ? GetNamedPipeServerProcessId(h, &pid) :
+		    GetNamedPipeClientProcessId(h, &pid), 0);
+		ASSERT_INT_EQ(pid, GetCurrentProcessId());
+	}
+	ASSERT_INT_EQ(close(p[0]), 0);
+	ASSERT_INT_EQ(close(p[1]), 0);
+	TEST_DONE();
+
+	TEST_START("close completes pending relay reads");
+	for (i = 0; i < 32; i++) {
+		ASSERT_INT_EQ(w32_mux_pipe(p), 0);
+		ASSERT_INT_EQ(fcntl(p[0], F_SETFL, O_NONBLOCK), 0);
+		ASSERT_INT_EQ(read(p[0], &byte, 1), -1);
+		ASSERT_INT_EQ(errno, EAGAIN);
+		ASSERT_INT_EQ(close(p[0]), 0);
+		ASSERT_INT_EQ(close(p[1]), 0);
+		SleepEx(0, TRUE);
+	}
+	TEST_DONE();
+
 	TEST_START("mux pipe path boundaries and absolute normalization");
 	snprintf(path, sizeof(path), "mux-%lu/a/b-c", GetCurrentProcessId());
 	snprintf(other, sizeof(other), "mux-%lu/a-b/c", GetCurrentProcessId());
@@ -749,7 +851,7 @@ mux_pipe_tests(void)
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
 	strlcpy(addr.sun_path, absolute, sizeof(addr.sun_path));
-	client = socket(AF_UNIX, SOCK_STREAM, 0);
+	client = w32_mux_socket(1000);
 	ASSERT_INT_NE(client, -1);
 	ASSERT_INT_EQ(connect(client, (struct sockaddr *)&addr, sizeof(addr)), 0);
 	peer = accept(listener, NULL, NULL);
@@ -759,8 +861,53 @@ mux_pipe_tests(void)
 	ASSERT_INT_EQ(getpeereid(peer, &uid, &gid), 0);
 	TEST_DONE();
 
+	TEST_START("descriptor offer must belong to the pinned control process");
+	{
+		wchar_t shell[MAX_PATH], commandline[256];
+		STARTUPINFOW si = { sizeof(si) };
+		PROCESS_INFORMATION pi = { 0 };
+		snprintf(other, sizeof(other), "\\\\.\\pipe\\openssh-offer-test-%lu",
+		    GetCurrentProcessId());
+		second = w32_mux_listener(other);
+		ASSERT_INT_NE(second, -1);
+		ASSERT_INT_NE(GetSystemDirectoryW(shell, MAX_PATH), 0);
+		wcscat_s(shell, MAX_PATH, L"\\cmd.exe");
+		swprintf_s(commandline, 256, L"cmd /d /q /c set /p reply=<%hs", other);
+		ASSERT_INT_NE(CreateProcessW(shell, commandline, NULL, NULL, FALSE,
+		    CREATE_NO_WINDOW, NULL, NULL, &si, &pi), 0);
+		CloseHandle(pi.hThread);
+		time_val.tv_sec = 5;
+		time_val.tv_usec = 0;
+		FD_ZERO(&read_set);
+		FD_SET(second, &read_set);
+		ASSERT_INT_EQ(select(second + 1, &read_set, NULL, NULL, &time_val), 1);
+		received = accept(second, NULL, NULL);
+		ASSERT_INT_NE(received, -1);
+		ASSERT_INT_EQ(w32_mux_same_peer(peer, received), -1);
+		ASSERT_INT_EQ(errno, EPERM);
+		ASSERT_INT_EQ(write(received, "ok\r\n", 4), 4);
+		ASSERT_INT_EQ(close(received), 0);
+		ASSERT_INT_EQ(close(second), 0);
+		ASSERT_INT_EQ(WaitForSingleObject(pi.hProcess, 5000), WAIT_OBJECT_0);
+		CloseHandle(pi.hProcess);
+	}
+	TEST_DONE();
+
+	TEST_START("stopped mux listener respects the connection deadline");
+	ASSERT_INT_EQ(close(listener), 0);
+	second = w32_mux_socket(100);
+	ASSERT_INT_NE(second, -1);
+	{
+		ULONGLONG start = GetTickCount64();
+		ASSERT_INT_EQ(connect(second, (struct sockaddr *)&addr, sizeof(addr)), -1);
+		ASSERT_INT_EQ(errno, ETIMEDOUT);
+		ASSERT_INT_LT(GetTickCount64() - start, 2000);
+	}
+	ASSERT_INT_EQ(close(second), 0);
+	TEST_DONE();
+
 	TEST_START("mux descriptor transfer and forged sender rejection");
-	ASSERT_INT_EQ(pipe(p), 0);
+	ASSERT_INT_EQ(w32_mux_pipe(p), 0);
 	ASSERT_INT_EQ(mm_send_fd(client, p[0]), 0);
 	received = mm_receive_fd(peer);
 	ASSERT_INT_NE(received, -1);
@@ -779,7 +926,6 @@ mux_pipe_tests(void)
 	ASSERT_INT_EQ(errno, EPERM);
 	ASSERT_INT_EQ(close(peer), 0);
 	ASSERT_INT_EQ(close(client), 0);
-	ASSERT_INT_EQ(close(listener), 0);
 	TEST_DONE();
 
 	TEST_START("mux endpoint cleanup preserves filesystem data");
@@ -817,7 +963,7 @@ mux_pipe_tests(void)
 		listener = mux_test_bind(path);
 		ASSERT_INT_EQ(listen(listener, 1), 0);
 		if (i & 1) {
-			client = socket(AF_UNIX, SOCK_STREAM, 0);
+			client = w32_mux_socket(1000);
 			ASSERT_INT_NE(client, -1);
 			ASSERT_INT_EQ(connect(client, (struct sockaddr *)&addr,
 			    sizeof(addr)), 0);
@@ -831,7 +977,7 @@ mux_pipe_tests(void)
 	{
 		char buf[65536] = { 0 };
 		ULONGLONG started;
-		ASSERT_INT_EQ(pipe(p), 0);
+		ASSERT_INT_EQ(w32_mux_pipe(p), 0);
 		ASSERT_INT_EQ(fcntl(p[1], F_SETFL, O_NONBLOCK), 0);
 		ASSERT_INT_EQ(write(p[1], buf, sizeof(buf)), sizeof(buf));
 		ASSERT_INT_EQ(w32_close_mux_pipe(p[1], 0), 1);
@@ -851,5 +997,6 @@ socket_tests()
 	socket_nonblocking_io_tests();
 	socket_select_tests();
 	socket_typical_ssh_payload_tests();
+	mux_restricted_writer_test();
 	mux_pipe_tests();
 }

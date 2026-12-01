@@ -281,18 +281,37 @@ The MUX_S_PERMISSION_DENIED and MUX_S_FAILURE include a reason:
 
 12. Windows transport and console relay
 
-On Windows, filesystem-style ControlPaths name local pipes, not filesystem
-objects. The pipe name is "\\.\pipe\openssh-uds-v2-" followed by the lower-case
-hex SHA-256 of the absolute, lexically normalized UTF-16LE path (including
-its terminating NUL) and the current user's binary SID. Path case is
-preserved. Literal "\\.\pipe\..." names bypass this mapping. There is no
-fallback to the earlier, collision-prone path mangling; restart development
-masters after upgrading. Endpoint cleanup closes handles and never unlinks
-ControlPath from the filesystem.
+Windows mux uses local named pipes. For a filesystem-style ControlPath, the
+pipe name is "\\.\pipe\openssh-uds-v3-" followed by the lower-case hex SHA-256
+of the absolute, lexically normalized UTF-16LE path (including its terminating
+NUL), the binary logon SID and the authentication LUID (low then high DWORD,
+little-endian). Tokens without a logon SID use their user SID.
+Path case is preserved. Literal "\\.\pipe\..." names bypass this mapping.
+Directory permissions do not govern these endpoints. Closing the last pipe
+instance releases the name. Restart older development masters after upgrading.
 
-Both peers must have the same Windows user SID, integrity level and elevation
-state. The client authenticates the pipe server before its hello. Descriptor
-transfer replaces SCM_RIGHTS with a packed, little-endian record:
+The listener grants access to the logon SID (or its service fallback) and
+SYSTEM, rejects remote clients and claims the first instance exclusively.
+Both sides check the account SID, authentication LUID, integrity level,
+elevation, group attributes and available privileges. AppContainer tokens
+and tokens with restricting SIDs are rejected. The master also checks the
+pipe client's effective security context after reading each control packet.
+Access to an admitted control connection conveys use of the authenticated
+SSH transport; applications must keep that connection private.
+
+Windows masters advertise "fd-offer@win32.openssh.com" with an empty value.
+A passenger creates a non-inheritable, first-instance listener and places
+its 32-character random lower-case hex suffix in the reserved string of
+MUX_C_NEW_SESSION or MUX_C_NEW_STDIO_FWD. The master connects to
+"\\.\pipe\openssh-fd-offer-" plus that suffix. Both parties check the new
+endpoint against the live process pinned on the control connection before
+transferring descriptors. Possession of a delegated control handle alone
+does not authorize naming handles in the original client's process.
+A client requiring descriptor transfer falls back to a direct connection
+when the master lacks this extension.
+
+The client sends one packed, little-endian record per descriptor on the
+offer pipe:
 
 	uint32	0x77465044 (magic)
 	uint32	sender process ID
