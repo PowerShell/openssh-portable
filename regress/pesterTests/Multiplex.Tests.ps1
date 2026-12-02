@@ -55,13 +55,15 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
 
         function Invoke-MuxRedirect {
             param([string]$ClientArguments, [int]$Copies = 1, [int]$Padding = 32768,
-                [uint32]$Access = 0x40000000)
+                [uint32]$Access = 0x40000000, [switch]$SharedPipe)
             $prefix = "existing-prefix`r`n"
             [IO.File]::WriteAllText($stdoutFile, $prefix + (' ' * $Padding) + 'existing-tail')
             $argsFile = Join-Path $testDir 'redirect-arguments.txt'
             [IO.File]::WriteAllText($argsFile, $ClientArguments)
             $helper = Join-Path $PSScriptRoot 'utilities\Invoke-MuxRedirect.ps1'
-            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $helper $sshExe $stdoutFile $argsFile $prefix.Length $Copies $Access
+            $extra = @()
+            if ($SharedPipe) { $extra += '-SharedPipe' }
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $helper $sshExe $stdoutFile $argsFile $prefix.Length $Copies $Access @extra
         }
 
         function Start-MuxMaster
@@ -513,6 +515,13 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             ssh -F NUL -S $controlPath -oControlMaster=auto -oControlPersist=30 -oBatchMode=yes -oConnectTimeout=3 -o "ProxyCommand=cmd.exe /d /c echo mux-proxy-diagnostic 1>&2" 127.0.0.1 2>$stderrFile
             $LASTEXITCODE | Should Be 255
             $stderrFile | Should Contain "^mux-proxy-diagnostic"
+        }
+
+        It "$tC.$tI - replacing stdout keeps stderr usable when both inherit the same pipe handle" -skip:$skip {
+            Invoke-MuxRedirect '-nv -S none test_target echo pipe-output' -SharedPipe
+            $LASTEXITCODE | Should Be 0
+            $stdoutFile | Should Contain '^pipe-output\s*$'
+            $stdoutFile | Should Contain 'Exit status 0'
         }
 
         It "$tC.$tI - shared overlapped stdout and stderr preserve the passenger file position" -skip:$skip {

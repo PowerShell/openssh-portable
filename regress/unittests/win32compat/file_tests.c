@@ -462,6 +462,14 @@ file_miscellaneous_tests()
 	ASSERT_INT_NE(f, -1);
 	int f1 = dup(f);
 	ASSERT_INT_NE(f1, -1);
+	ASSERT_INT_EQ(dup2(f, f), f);
+	ASSERT_INT_EQ(dup2(f, MAX_FDS), -1);
+	ASSERT_INT_EQ(errno, EBADF);
+	ASSERT_INT_EQ(dup2(-1, f1), -1);
+	ASSERT_INT_EQ(errno, EBADF);
+	ASSERT_INT_EQ(write(f1, "a", 1), 1);
+	ASSERT_INT_EQ(dup2(f, f1), f1);
+	ASSERT_INT_EQ(write(f, "b", 1), 1);
 	HANDLE h = w32_fd_to_handle(f);
 	ASSERT_HANDLE(h);
 	close(f);

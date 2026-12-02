@@ -173,23 +173,25 @@ fd_table_initialize()
 		if (FILETYPE(pio) == FILE_TYPE_DISK) {
 			handle_io_type(pio->handle, &pio->type);
 			pio->stdio_disk = pio->type == NONSOCK_FD;
-			/* STARTUPINFO can put one HANDLE value in two standard slots.
-			 * Each fd must own a reference when ssh closes or replaces it. */
-			for (int j = 0; j < fd_num; j++) {
-				struct w32_io *prev = fd_table.w32_ios[j];
-				if (prev == NULL || pio->handle != prev->handle)
-					continue;
-				HANDLE copy;
-				DWORD flags;
-				if (!GetHandleInformation(pio->handle, &flags) ||
-				    !DuplicateHandle(GetCurrentProcess(), pio->handle,
-				    GetCurrentProcess(), &copy, 0, flags & HANDLE_FLAG_INHERIT,
-				    DUPLICATE_SAME_ACCESS) ||
-				    !SetStdHandle(wh_index[fd_num], copy))
-					fatal("cannot duplicate shared standard file handle");
-				pio->handle = copy;
-				break;
-			}
+		}
+		/* STARTUPINFO may repeat a HANDLE for 2>&1. Give each closable
+		 * fd its own reference before stdout can be replaced by NUL.
+		 * Console handles are borrowed by syncio_close(). */
+		for (int j = 0; j < fd_num; j++) {
+			struct w32_io *prev = fd_table.w32_ios[j];
+			HANDLE copy;
+			DWORD flags;
+			if (prev == NULL || pio->handle != prev->handle ||
+			    w32_handle_is_console(pio->handle))
+				continue;
+			if (!GetHandleInformation(pio->handle, &flags) ||
+			    !DuplicateHandle(GetCurrentProcess(), pio->handle,
+			    GetCurrentProcess(), &copy, 0, flags & HANDLE_FLAG_INHERIT,
+			    DUPLICATE_SAME_ACCESS) ||
+			    !SetStdHandle(wh_index[fd_num], copy))
+				fatal("cannot duplicate shared standard handle");
+			pio->handle = copy;
+			break;
 		}
 	}
 
@@ -1363,6 +1365,7 @@ dup_handle(int fd)
 		if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &dup_handle, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
 			errno = EOTHER;
 			error("dup - ERROR: DuplicatedHandle() :%d", GetLastError());
+			return NULL;
 		}
 		return dup_handle;
 	}
@@ -1374,8 +1377,12 @@ w32_dup2(int oldfd, int newfd)
 	struct w32_io* pio;
 	CHECK_FD(oldfd);
 
-	if (fd_table.w32_ios[newfd])
-		w32_close(newfd);
+	if (newfd < 0 || newfd >= MAX_FDS) {
+		errno = EBADF;
+		return -1;
+	}
+	if (oldfd == newfd)
+		return newfd;
 
 	pio = malloc(sizeof(struct w32_io));
 	if (pio == NULL) {
@@ -1394,23 +1401,23 @@ w32_dup2(int oldfd, int newfd)
 	if (pio->type == SOCK_FD)
 		pio->internal.state = SOCK_READY;
 
+	/* Do not disturb the destination until duplication has succeeded. */
+	if (fd_table.w32_ios[newfd])
+		w32_close(newfd);
 	fd_table_set(pio, newfd);
-	return 0;
+	return newfd;
 }
 
 int
 w32_dup(int oldfd)
 {
-	int min_index, r;
+	int min_index;
 	CHECK_FD(oldfd);
 
 	if ((min_index = fd_table_get_min_index()) == -1)
 		return -1;
 
-	if ((r = w32_dup2(oldfd, min_index)) != 0)
-		return r;
-
-	return min_index;
+	return w32_dup2(oldfd, min_index);
 }
 
 
