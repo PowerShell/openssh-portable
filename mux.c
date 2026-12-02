@@ -2245,8 +2245,14 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 				    (!ent->rd_done || ent->buf_len > 0))
 					pending = 1;
 			}
-			if (!pending)
+			if (!pending) {
+				for (i = STDOUT_FILENO; i < r->nent; i++) {
+					if (r->ent[i].is_console &&
+					    w32_mux_flush_console(i) == -1)
+						goto incomplete;
+				}
 				break;
+			}
 			if (monotime() >= drain_deadline)
 				goto incomplete;
 		}

@@ -707,9 +707,41 @@ file_link_tests()
 	_wsystem(L"RD /S /Q win32compat-tmp >NUL 2>&1");
 }
 
+DWORD console_utf8_chunk(char *, DWORD, char [3], DWORD *);
+
+static void
+console_utf8_tests(void)
+{
+	const char *characters[] = { "\xc2\xa3", "\xe2\x82\xac", "\xf0\x9f\x99\x82" };
+	char buf[8192 + 3], tail[3];
+	DWORD len, n;
+
+	TEST_START("console UTF-8 at every split across an 8 KiB write");
+	for (size_t i = 0; i < sizeof(characters) / sizeof(characters[0]); i++) {
+		len = (DWORD)strlen(characters[i]);
+		for (DWORD split = 1; split < len; split++) {
+			n = 0;
+			memset(buf, 'a', 8192 - split);
+			memcpy(buf + 8192 - split, characters[i], split);
+			ASSERT_INT_EQ(console_utf8_chunk(buf, 8192, tail, &n), 8192 - split);
+			ASSERT_INT_EQ(n, split);
+			memcpy(buf, characters[i] + split, len - split);
+			buf[len - split] = '\0';
+			ASSERT_INT_EQ(console_utf8_chunk(buf, len - split + 1, tail, &n), len + 1);
+			ASSERT_MEM_EQ(buf, characters[i], len + 1);
+			ASSERT_INT_EQ(n, 0);
+		}
+	}
+	memcpy(buf, "\xed\xa0", 2); /* can't start a Unicode scalar */
+	ASSERT_INT_EQ(console_utf8_chunk(buf, 2, tail, &n), 2);
+	ASSERT_INT_EQ(n, 0);
+	TEST_DONE();
+}
+
 void
 file_tests()
 {
+	console_utf8_tests();
 	file_simple_fileio();
 	file_simple_fileio_mode();
 	file_blocking_io_tests();

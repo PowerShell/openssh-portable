@@ -659,6 +659,16 @@ w32_mux_is_console(int fd)
 	return w32_handle_is_console(w32_fd_to_handle(fd));
 }
 
+int
+w32_mux_flush_console(int fd)
+{
+	CHECK_FD(fd);
+	DWORD error = console_flush_utf8(fd_table.w32_ios[fd]);
+	if (error)
+		errno = errno_from_Win32Error(error);
+	return error ? -1 : 0;
+}
+
 /* A mux channel must retain its buffer until Windows has actually written
  * it. Otherwise channel EOF can close a still-blocked output on the master
  * thread, and a passenger can exit before its last console write completes. */

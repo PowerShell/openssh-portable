@@ -187,15 +187,67 @@ WriteAPCProc(_In_ ULONG_PTR dwParam)
 }
 
 
-/* Convert the complete byte span, including embedded NULs. A short or
- * failed console write must not be acknowledged as a delivered buffer. */
+/* Leave a trailing UTF-8 prefix for the next write on this descriptor.
+ * Invalid input elsewhere is handled by MultiByteToWideChar. */
 static DWORD
-write_console_utf8(HANDLE output, const char *buf, DWORD bytes)
+utf8_tail_length(const BYTE *buf, DWORD bytes)
+{
+	DWORD i = bytes, width;
+	BYTE lead;
+
+	while (i && bytes - i < 3 && (buf[i - 1] & 0xc0) == 0x80)
+		i--;
+	if (!i)
+		return 0;
+	lead = buf[--i];
+	if (lead < 0xc2 || lead > 0xf4)
+		return 0;
+	if (bytes - i > 1 && ((lead == 0xe0 && buf[i + 1] < 0xa0) ||
+	    (lead == 0xed && buf[i + 1] >= 0xa0) ||
+	    (lead == 0xf0 && buf[i + 1] < 0x90) ||
+	    (lead == 0xf4 && buf[i + 1] >= 0x90)))
+		return 0; /* already invalid, regardless of the next byte */
+	width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+	return bytes - i < width ? bytes - i : 0;
+}
+
+DWORD
+console_flush_utf8(struct w32_io *pio)
+{
+	DWORD written;
+
+	if (!pio->utf8_tail_len)
+		return ERROR_SUCCESS;
+	if (!WriteConsoleW(pio->handle, L"\xfffd", 1, &written, NULL) || written != 1)
+		return ERROR_WRITE_FAULT;
+	pio->utf8_tail_len = 0;
+	return ERROR_SUCCESS;
+}
+
+/* Return the complete prefix in buf and save the rest for the next call.
+ * The caller reserves three extra bytes for the previous prefix. */
+DWORD
+console_utf8_chunk(char *buf, DWORD bytes, char tail[3], DWORD *tail_len)
+{
+	if (*tail_len) {
+		memmove(buf + *tail_len, buf, bytes);
+		memcpy(buf, tail, *tail_len);
+		bytes += *tail_len;
+	}
+	*tail_len = utf8_tail_length((const BYTE *)buf, bytes);
+	bytes -= *tail_len;
+	memcpy(tail, buf + bytes, *tail_len);
+	return bytes;
+}
+
+static DWORD
+write_console_utf8(struct w32_io *pio, char *buf, DWORD bytes)
 {
 	wchar_t *text;
 	DWORD n, off = 0, error = ERROR_SUCCESS;
 	int chars;
 
+	bytes = console_utf8_chunk(buf, bytes, pio->utf8_tail, &pio->utf8_tail_len);
 	if (bytes == 0)
 		return ERROR_SUCCESS;
 	if ((text = malloc(bytes * sizeof(*text))) == NULL)
@@ -203,7 +255,7 @@ write_console_utf8(HANDLE output, const char *buf, DWORD bytes)
 	if ((chars = MultiByteToWideChar(CP_UTF8, 0, buf, bytes, text, bytes)) == 0)
 		error = GetLastError();
 	while (off < (DWORD)chars) {
-		if (!WriteConsoleW(output, text + off, chars - off, &n, NULL) || !n) {
+		if (!WriteConsoleW(pio->handle, text + off, chars - off, &n, NULL) || !n) {
 			error = ERROR_WRITE_FAULT;
 			break;
 		}
@@ -223,11 +275,11 @@ WriteThread(_In_ LPVOID lpParameter)
 	if (w32_handle_is_console(WINHANDLE(pio))) {
 		pio->write_details.buf[pio->sync_write_status.to_transfer] = '\0';
 		if (0 == in_raw_mode) {
-			pio->sync_write_status.error = write_console_utf8(WINHANDLE(pio),
+			pio->sync_write_status.error = write_console_utf8(pio,
 			    pio->write_details.buf, pio->sync_write_status.to_transfer);
 			if (!pio->sync_write_status.error)
 				pio->sync_write_status.transferred = pio->sync_write_status.to_transfer;
-		} else {
+		} else if ((pio->sync_write_status.error = console_flush_utf8(pio)) == 0) {
 			pio->sync_write_status.error = processBuffer(WINHANDLE(pio),
 			    pio->write_details.buf, pio->sync_write_status.to_transfer,
 			    &pio->sync_write_status.transferred);
@@ -300,6 +352,7 @@ syncio_close(struct w32_io* pio)
 			CloseHandle(pio->write_overlapped.hEvent);
 	}
 
+	DWORD flush_error = console_flush_utf8(pio);
 	/* A worker may not yet have entered ReadFile when close starts. Retry
 	 * cancellation until it exits, then dispatch its completion APC. */
 	if (pio->read_overlapped.hEvent != NULL) {
@@ -323,5 +376,9 @@ syncio_close(struct w32_io* pio)
 	if (pio->write_details.buf)
 		free(pio->write_details.buf);
 	free(pio);
+	if (flush_error) {
+		errno = errno_from_Win32Error(flush_error);
+		return -1;
+	}
 	return 0;
 }

@@ -99,6 +99,8 @@ struct w32_io {
 	size_t mux_write_unreported;	/* bytes queued by w32_mux_write */
 	struct w32_io *next_abandoned;	/* main-thread cancellation list */
 	LONG closing;			/* synchronous reader cancellation */
+	char utf8_tail[3];		/* incomplete cooked console output */
+	DWORD utf8_tail_len;
 	DWORD fd_flags;			/*fd flags from POSIX*/
 	DWORD fd_status_flags;		/*fd status flags from POSIX*/
 
@@ -133,6 +135,7 @@ struct w32_io {
 extern HANDLE main_thread;
 
 BOOL w32_io_is_blocking(struct w32_io*);
+DWORD console_flush_utf8(struct w32_io *);
 BOOL w32_io_is_io_available(struct w32_io* pio, BOOL rd);
 int wait_for_any_event(HANDLE* events, int num_events, DWORD milli_seconds);
 int w32_same_file(int fd1, int fd2);
