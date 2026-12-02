@@ -914,6 +914,9 @@ mux_pipe_tests(void)
 		ASSERT_INT_EQ(select(second + 1, &read_set, NULL, NULL, &time_val), 1);
 		received = accept(second, NULL, NULL);
 		ASSERT_INT_NE(received, -1);
+		ASSERT_INT_EQ(w32_mux_authenticate(client, (intptr_t)pi.hProcess), -1);
+		ASSERT_INT_EQ(errno, EPERM);
+		ASSERT_INT_EQ(w32_mux_authenticate(client, (intptr_t)GetCurrentProcess()), 0);
 		ASSERT_INT_EQ(w32_mux_same_peer(peer, received), -1);
 		ASSERT_INT_EQ(errno, EPERM);
 		ASSERT_INT_EQ(write(received, "ok\r\n", 4), 4);

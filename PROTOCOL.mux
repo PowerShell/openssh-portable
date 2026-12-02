@@ -342,8 +342,11 @@ master does not advertise this extension.
 
 Windows ControlPersist starts an owned master for ControlMaster=yes or auto.
 It inherits a private argument section, a readiness event and explicit
-startup stdio. The master runs a permitted LocalCommand and waits for pending
-forward confirmations before publishing its listener. Authentication failure
+startup stdio. Before authentication, the child verifies the resolved destination
+and ControlPath against the parent's values and reserves the first pipe instance.
+It serves requests after LocalCommand and pending forward confirmations. The
+parent owns the startup job until the expected process answers the mux hello
+on the connection the passenger will use. Authentication failure
 ends the invocation. An auto client may attach to a competing ready master.
 Unsupported Windows job-list startup and ask/autoask use the direct path
 when there is no suitable master. ProxyCommand=- keeps the caller-supplied

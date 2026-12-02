@@ -82,6 +82,11 @@ void client_expect_confirm(struct ssh *, int, const char *,
 
 void	muxserver_listen(struct ssh *);
 int	muxclient(const char *);
+int	muxclient_connect(const char *, intptr_t);
+int	muxclient_request(int);
+#ifdef WINDOWS
+void	muxserver_reserve(void);
+#endif
 void	mux_exit_message(struct ssh *, Channel *, int);
 void	mux_tty_alloc_failed(struct ssh *ssh, Channel *);
 

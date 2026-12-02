@@ -188,10 +188,11 @@ static int ssh_session2(struct ssh *, const struct ssh_conn_info *);
 static void load_public_identity_files(const struct ssh_conn_info *);
 static void main_sigchld_handler(int);
 #ifdef WINDOWS
-static int ssh_controlpersist_spawn(struct ssh *);
+static int ssh_controlpersist_spawn(struct ssh *, const struct ssh_conn_info *);
+static char *controlpersist_target(const struct ssh_conn_info *);
 /* ControlPersist spawn/detach primitives, in contrib/win32/win32compat/misc.c */
-void w32_controlpersist_args(int *, char ***);
-intptr_t w32_spawn_control_master(char *const args[], int, intptr_t *ready_event,
+char *w32_controlpersist_args(int *, char ***);
+intptr_t w32_spawn_control_master(const char *, char *const args[], int, intptr_t *ready_event,
     intptr_t *startup_job);
 int w32_wait_controlpersist_ready(intptr_t proc, intptr_t ready_event,
     int timeout_ms);
@@ -667,12 +668,15 @@ main(int ac, char **av)
 	struct utsname utsname;
 #endif /* WINDOWS */
 	struct ssh_conn_info *cinfo = NULL;
+#ifdef WINDOWS
+	char *expected_target, *target;
+#endif
 
 	/* Ensure that fds 0, 1 and 2 are open or directed to /dev/null */
 	sanitise_stdfd();
 #ifdef WINDOWS
 	/* Consume startup state before configuration can run Match exec helpers. */
-	w32_controlpersist_args(&ac, &av);
+	expected_target = w32_controlpersist_args(&ac, &av);
 #endif
 
 	/*
@@ -1705,6 +1709,15 @@ main(int ac, char **av)
 		}
 	}
 
+#ifdef WINDOWS
+	if (expected_target != NULL) {
+		target = controlpersist_target(cinfo);
+		if (options.control_path == NULL || strcmp(target, expected_target) != 0)
+			fatal("persistent master destination or ControlPath changed during startup");
+		free(target);
+		muxserver_reserve();
+	}
+#endif
 	if (muxclient_command != 0 && options.control_path == NULL)
 		fatal("No ControlPath specified for \"-O\" command");
 	if (options.control_path != NULL) {
@@ -1731,7 +1744,7 @@ main(int ac, char **av)
 		 * process keeps control_persist so its idle timeout applies.
 		 */
 		if (options.control_persist && !w32_is_controlpersist_master()) {
-			if (ssh_controlpersist_spawn(ssh))
+			if (ssh_controlpersist_spawn(ssh, cinfo))
 				goto skip_connect;
 			options.control_persist = 0;
 		}
@@ -1939,6 +1952,19 @@ main(int ac, char **av)
 }
 
 #ifdef WINDOWS
+/* Compare the expanded fields independently of the user's ControlPath
+ * template (which need not contain %C). argv_assemble quotes field boundaries. */
+static char *
+controlpersist_target(const struct ssh_conn_info *ci)
+{
+	char *fields[] = { ci->remhost, ci->portstr, ci->remuser,
+	    options.host_key_alias ? options.host_key_alias : "",
+	    options.proxy_command ? options.proxy_command : "",
+	    options.control_path ? options.control_path : "" };
+
+	return argv_assemble(sizeof(fields) / sizeof(fields[0]), fields);
+}
+
 /*
  * Windows ControlPersist. There is no fork(), so we cannot background an
  * already-authenticated connection like POSIX does. Instead, when the user
@@ -1951,10 +1977,11 @@ main(int ac, char **av)
  * direct, non-persistent connection). Authentication failures are final.
  */
 static int
-ssh_controlpersist_spawn(struct ssh *ssh)
+ssh_controlpersist_spawn(struct ssh *ssh, const struct ssh_conn_info *ci)
 {
 	intptr_t proc, ready_event, startup_job;
-	int r, sock, cleanup;
+	char *target;
+	int r, sock = -1, cleanup;
 
 	/* A preconnected stdio transport belongs to the invoking process. */
 	if (!options.control_persist || options.control_path == NULL ||
@@ -1973,9 +2000,11 @@ ssh_controlpersist_spawn(struct ssh *ssh)
 	}
 
 	debug_f("starting persistent mux master for %s", options.control_path);
-	proc = w32_spawn_control_master(saved_av,
+	target = controlpersist_target(ci);
+	proc = w32_spawn_control_master(target, saved_av,
 	    options.permit_local_command && options.local_command != NULL,
 	    &ready_event, &startup_job);
+	free(target);
 	if (proc == -1) {
 		error("could not start persistent control master");
 		return 0;
@@ -1990,28 +2019,33 @@ ssh_controlpersist_spawn(struct ssh *ssh)
 	if (r != 1 && r != 2)
 		debug_f("persistent master %s", r == 0 ?
 		    "exited before it was ready" : "was not ready in time");
-	/* Release ownership before muxclient(), which normally exits. Failure
-	 * cancels only this startup and its descendants, never another master. */
-	cleanup = w32_finish_controlpersist_startup(proc, startup_job, r == 1);
+	/* Keep the kill-on-close job armed until the expected child has
+	 * answered the mux hello on the actual connection we will use. */
+	if (r == 1) {
+		options.control_master = SSHCTL_MASTER_NO;
+		sock = muxclient_connect(options.control_path, proc);
+	}
+	cleanup = w32_finish_controlpersist_startup(proc, startup_job, sock != -1);
 	w32_close_handle(ready_event);
 	w32_close_handle(proc);
 	if (cleanup == -1)
 		fatal("could not clean up persistent master startup");
-	if (r != 1 && r != 2)
-		fatal("persistent control master failed during startup");
-	if (r == 2 && options.control_master == SSHCTL_MASTER_YES)
-		return 0;
-	options.control_master = SSHCTL_MASTER_NO;
-	if (r == 1)
+	if (r == 2) {
+		if (options.control_master == SSHCTL_MASTER_YES)
+			return 0;
+		options.control_master = SSHCTL_MASTER_NO;
+		sock = muxclient_connect(options.control_path, 0);
+		if (sock == -1)
+			return 0;
+	} else if (sock == -1)
+		fatal("persistent control master failed during startup or attachment");
+	else
 		clear_forwardings(&options);
-	/* A competing startup may have won the bind even if our child failed. */
-	if ((sock = muxclient(options.control_path)) >= 0) {
+	if ((sock = muxclient_request(sock)) >= 0) {
 		ssh_packet_set_connection(ssh, sock, sock);
 		ssh_packet_set_mux(ssh);
 		return 1;
 	}
-	if (r == 2)
-		return 0;
 	fatal("could not attach to persistent control master");
 }
 #endif /* WINDOWS */
@@ -2077,8 +2111,6 @@ static void
 controlpersist_ready(struct ssh *ssh)
 {
 	muxserver_listen(ssh);
-	if (muxserver_sock == -1)
-		cleanup_exit(254); /* competing listener; parent may reuse it */
 	if (stdfd_devnull(1, 1, 1) == -1)
 		fatal_f("stdfd_devnull failed");
 	w32_detach_console();

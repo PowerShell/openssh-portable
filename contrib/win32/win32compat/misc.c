@@ -545,12 +545,14 @@ env_block_set(const wchar_t *entry)
 #define MASTER_ARGS_MAX (256 * 1024)
 
 static HANDLE
-master_args_section(char *const args[], DWORD *size)
+master_args_section(const char *target, char *const args[], DWORD *size)
 {
-	size_t len, total = 0;
+	size_t len, total = strlen(target) + 1;
 	HANDLE mapping, readonly = NULL;
 	char *view, *p;
 
+	if (total > MASTER_ARGS_MAX)
+		return NULL;
 	for (int i = 0; args[i]; i++) {
 		len = strlen(args[i]) + 1;
 		if (len > MASTER_ARGS_MAX - total)
@@ -565,7 +567,9 @@ master_args_section(char *const args[], DWORD *size)
 		CloseHandle(mapping);
 		return NULL;
 	}
-	p = view;
+	len = strlen(target) + 1;
+	memcpy(view, target, len);
+	p = view + len;
 	for (int i = 0; args[i]; i++) {
 		len = strlen(args[i]) + 1;
 		memcpy(p, args[i], len);
@@ -588,8 +592,8 @@ master_args_section(char *const args[], DWORD *size)
  * The handle list contains the event, argument section and startup stdio.
  */
 intptr_t
-w32_spawn_control_master(char *const args[], int command_stdout, intptr_t *ready_event,
-    intptr_t *startup_job)
+w32_spawn_control_master(const char *target, char *const args[], int command_stdout,
+    intptr_t *ready_event, intptr_t *startup_job)
 {
 	wchar_t exe_w[32768], env_entry[96];
 	DWORD arg_size;
@@ -618,7 +622,7 @@ w32_spawn_control_master(char *const args[], int command_stdout, intptr_t *ready
 	if ((cmdline_w = calloc(len + 3, sizeof(*cmdline_w))) == NULL)
 		goto done;
 	swprintf_s(cmdline_w, len + 3, L"\"%ls\"", exe_w);
-	if ((inherited[4] = master_args_section(args, &arg_size)) == NULL)
+	if ((inherited[4] = master_args_section(target, args, &arg_size)) == NULL)
 		goto done;
 
 	if ((event = CreateEventW(&sa, TRUE, FALSE, NULL)) == NULL) {
@@ -799,7 +803,7 @@ w32_close_handle(intptr_t h)
 }
 
 /* Decode the private startup handles exactly once, before parsing options. */
-void
+char *
 w32_controlpersist_args(int *argc, char ***argv)
 {
 	char *marker = NULL, *end, *p;
@@ -814,7 +818,7 @@ w32_controlpersist_args(int *argc, char ***argv)
 	_dupenv_s(&marker, &len, W32_CONTROLPERSIST_ENV);
 	controlpersist_master = marker != NULL;
 	if (marker == NULL)
-		return;
+		return NULL;
 	if (*argc != 1 || _putenv_s(W32_CONTROLPERSIST_ENV, "") != 0)
 		fatal("invalid persistent master invocation");
 	p = marker;
@@ -843,9 +847,12 @@ w32_controlpersist_args(int *argc, char ***argv)
 	for (DWORD i = 0; i < size; i++)
 		if (copy[i] == 0)
 			count++;
-	if ((args = calloc(count + 1, sizeof(*args))) == NULL)
+	if (count < 2 || *copy == 0)
+		fatal("missing persistent master destination or argv");
+	if ((args = calloc(count, sizeof(*args))) == NULL)
 		fatal("allocating persistent master arguments");
-	p = copy;
+	p = copy + strlen(copy) + 1;
+	count--;
 	for (size_t i = 0; i < count; i++) {
 		args[i] = p;
 		p += strlen(p) + 1;
@@ -854,6 +861,7 @@ w32_controlpersist_args(int *argc, char ***argv)
 	controlpersist_ready_event = handles[0];
 	*argc = (int)count;
 	*argv = args;
+	return copy;
 }
 
 int
@@ -2472,7 +2480,7 @@ bash_to_win_path(const char *in, char *out, const size_t out_len)
 int
 getpeereid(int s, uid_t *euid, gid_t *egid)
 {
-	if (w32_mux_authenticate(s) == -1)
+	if (w32_mux_authenticate(s, 0) == -1)
 		return -1;
 	*euid = geteuid();
 	*egid = getegid();

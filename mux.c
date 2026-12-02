@@ -1464,6 +1464,22 @@ mux_tty_alloc_failed(struct ssh *ssh, Channel *c)
 	sshbuf_free(m);
 }
 
+#ifdef WINDOWS
+static int reserved_listener = -1;
+
+/* Claim the first instance before authentication, forwarding or LocalCommand.
+ * The client loop only accepts requests after muxserver_listen registers it. */
+void
+muxserver_reserve(void)
+{
+	if ((reserved_listener = w32_mux_listener(options.control_path)) != -1)
+		return;
+	if (errno == EADDRINUSE)
+		cleanup_exit(254); /* competing master */
+	fatal_f("cannot reserve control pipe: %s", strerror(errno));
+}
+#endif
+
 /* Prepare a mux master to listen on a Unix domain socket. */
 void
 muxserver_listen(struct ssh *ssh)
@@ -1489,7 +1505,11 @@ muxserver_listen(struct ssh *ssh)
 	 * creation is atomic (FILE_FLAG_FIRST_PIPE_INSTANCE) and reports
 	 * EADDRINUSE if the name is owned by another process.
 	 */
-	muxserver_sock = w32_mux_listener(options.control_path);
+	if (reserved_listener != -1) {
+		muxserver_sock = reserved_listener;
+		reserved_listener = -1;
+	} else
+		muxserver_sock = w32_mux_listener(options.control_path);
 	if (muxserver_sock < 0) {
 		oerrno = errno;
 		if (oerrno == EINVAL || oerrno == EADDRINUSE) {
@@ -3111,12 +3131,10 @@ mux_client_request_stop_listening(int fd)
 
 /* Multiplex client main loop. */
 int
-muxclient(const char *path)
+muxclient_connect(const char *path, intptr_t expected_process)
 {
 	struct sockaddr_un addr;
 	int sock, timeout = options.connection_timeout, timeout_ms = -1;
-	u_int pid;
-	char *info = NULL;
 
 	if (muxclient_command == 0) {
 		if (options.stdio_forward_host != NULL)
@@ -3176,14 +3194,9 @@ muxclient(const char *path)
 		return -1;
 	}
 #ifdef WINDOWS
-	/* A pipe DACL protects the creator, not clients of a squatted name. */
-	{
-		uid_t uid;
-		gid_t gid;
-
-		if (getpeereid(sock, &uid, &gid) == -1 || uid != geteuid())
-			fatal("Control socket peer authentication failed for %.100s", path);
-	}
+	/* Authenticate the pipe server before sending the hello. */
+	if (w32_mux_authenticate(sock, expected_process) == -1)
+		fatal("Control socket peer authentication failed for %.100s", path);
 #endif
 	set_nonblock(sock);
 
@@ -3192,6 +3205,8 @@ muxclient(const char *path)
 		timeout_ms = timeout * 1000;
 
 #ifdef WINDOWS
+	if (expected_process && timeout_ms == -1)
+		timeout_ms = 15000;
 	muxclient_fd_offer = muxclient_tty_relay = muxclient_size_sent = 0;
 #endif
 	if (mux_client_hello_exchange(sock, timeout_ms) != 0) {
@@ -3219,6 +3234,15 @@ muxclient(const char *path)
 		return -1;
 	}
 #endif
+
+	return sock;
+}
+
+int
+muxclient_request(int sock)
+{
+	u_int pid;
+	char *info = NULL;
 
 	switch (muxclient_command) {
 	case SSHMUX_COMMAND_ALIVE_CHECK:
@@ -3285,4 +3309,11 @@ muxclient(const char *path)
 	default:
 		fatal("unrecognised muxclient_command %d", muxclient_command);
 	}
+}
+
+int
+muxclient(const char *path)
+{
+	int fd = muxclient_connect(path, 0);
+	return fd == -1 ? -1 : muxclient_request(fd);
 }

@@ -23,6 +23,7 @@
 int w32_mux_pipe(int *);
 int w32_mux_socket(int);
 int w32_mux_listener(const char *);
+int w32_mux_authenticate(int, intptr_t);
 int w32_mux_check_writer(int);
 int w32_mux_recv_fd(int, int);
 int w32_mux_same_peer(int, int);

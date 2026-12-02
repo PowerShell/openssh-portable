@@ -1265,7 +1265,7 @@ done:
 }
 
 int
-w32_mux_authenticate(int fd)
+w32_mux_authenticate(int fd, intptr_t expected_process)
 {
 	HANDLE proc = NULL, token = NULL, self = NULL;
 	struct w32_io *pio;
@@ -1277,8 +1277,10 @@ w32_mux_authenticate(int fd)
 	if (!pio->mux_timeout_ms ||
 	    !GetNamedPipeInfo(pio->handle, &flags, NULL, NULL, NULL))
 		goto done;
-	if (pio->mux_peer != NULL)
-		return 0;
+	if (pio->mux_peer != NULL) {
+		proc = pio->mux_peer;
+		goto check_peer;
+	}
 	if (flags & PIPE_SERVER_END) {
 		access |= PROCESS_DUP_HANDLE;
 		if (!GetNamedPipeClientProcessId(pio->handle, &pid))
@@ -1288,8 +1290,13 @@ w32_mux_authenticate(int fd)
 	if ((proc = OpenProcess(access, FALSE, pid)) == NULL ||
 	    !OpenProcessToken(proc, TOKEN_QUERY, &token) ||
 	    !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self) ||
-	    !mux_token_matches(token, self) ||
-	    WaitForSingleObject(proc, 0) != WAIT_TIMEOUT)
+	    !mux_token_matches(token, self))
+		goto done;
+check_peer:
+	/* Both handles pin their process objects throughout the comparison. */
+	if (WaitForSingleObject(proc, 0) != WAIT_TIMEOUT ||
+	    (expected_process && GetProcessId(proc) !=
+	    GetProcessId((HANDLE)expected_process)))
 		goto done;
 	pio->mux_peer = proc;
 	ok = TRUE;
@@ -1297,7 +1304,7 @@ done:
 	if (self) CloseHandle(self);
 	if (token) CloseHandle(token);
 	if (!ok) {
-		if (proc) CloseHandle(proc);
+		if (proc && proc != pio->mux_peer) CloseHandle(proc);
 		errno = EPERM;
 		return -1;
 	}

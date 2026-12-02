@@ -341,6 +341,46 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             }
         }
 
+        It "$tC.$tI - an explicit master collision runs LocalCommand only on the direct connection" -skip:$skip {
+            try {
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                $result = ssh -M -oControlPersist=30 -oPermitLocalCommand=yes -o "LocalCommand echo hook-ran" -S $controlPath test_target echo direct-ok
+                $LASTEXITCODE | Should Be 0
+                @($result | Where-Object { $_ -eq "hook-ran" }).Count | Should Be 1
+                @($result | Where-Object { $_ -eq "direct-ok" }).Count | Should Be 1
+                $check = ssh -S $controlPath -O check test_target 2>&1 | Out-String
+                $check | Should Match "pid=$($script:masterProc.Id)\)"
+            } finally {
+                Stop-MuxMaster
+            }
+        }
+
+        It "$tC.$tI - changed destination or ControlPath cancels startup before authentication" -skip:$skip {
+            Push-Location $testDir
+            try {
+                @('@echo off', 'if exist mux-target-seen exit /b 0', 'echo first>mux-target-seen', 'exit /b 1') | Set-Content mux-target.cmd -Encoding ASCII
+                foreach ($setting in 'ControlPath mux-alternate', 'HostName localhost', 'HostKeyAlias test_target') {
+                    Remove-Item -LiteralPath mux-target-seen -ErrorAction SilentlyContinue
+                    @('Match exec "mux-target.cmd"', " $setting", 'Host *', ' HostName 127.0.0.1',
+                      ' ControlMaster auto', ' ControlPersist 30', ' ControlPath mux-original') | Set-Content mux-target.conf -Encoding ASCII
+                    ssh -v -F mux-target.conf -p $port -oBatchMode=yes test_target echo unexpected 2>$stderrFile
+                    $LASTEXITCODE | Should Be 255
+                    $stderrFile | Should Contain "destination or ControlPath changed during startup"
+                    $stderrFile | Should Not Contain "Authenticating to "
+                    foreach ($path in 'mux-original', 'mux-alternate') {
+                        ssh -S $path -O check test_target 2>$null
+                        $LASTEXITCODE | Should Be 255
+                    }
+                }
+            } finally {
+                foreach ($path in 'mux-original', 'mux-alternate') {
+                    ssh -S $path -O exit test_target 2>$null
+                }
+                Remove-Item -LiteralPath mux-target.cmd,mux-target.conf,mux-target-seen -ErrorAction SilentlyContinue
+                Pop-Location
+            }
+        }
+
         It "$tC.$tI - forwarding-only startup opens no remote session" -skip:$skip {
             try {
                 $argsN = @("-v", "-n", "-N", "-oControlMaster=auto", "-oControlPersist=30", "-S", ('"{0}"' -f $controlPath), "test_target")
