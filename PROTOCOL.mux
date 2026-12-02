@@ -85,7 +85,8 @@ $TERM. zero or more environment strings may follow the command.
 The client then sends its standard input, output and error file
 descriptors (in that order) using Unix domain socket control messages.
 
-The contents of "reserved" are currently ignored.
+The Windows transport uses "reserved" for the descriptor offer in section 12.
+On Unix domain sockets the contents are ignored.
 
 If successful, the server will reply with MUX_S_SESSION_OPENED
 
@@ -130,7 +131,8 @@ A client may request the master to establish a stdio forwarding:
 The client then sends its standard input and output file descriptors
 (in that order) using Unix domain socket control messages.
 
-The contents of "reserved" are currently ignored.
+The Windows transport uses "reserved" for the descriptor offer in section 12.
+On Unix domain sockets the contents are ignored.
 
 A server may reply with a MUX_S_SESSION_OPENED, a MUX_S_PERMISSION_DENIED
 or a MUX_S_FAILURE.
@@ -326,8 +328,9 @@ supported; sockets and console handles cannot be passed. The sender must
 keep its handles open until MUX_S_SESSION_OPENED acknowledges the transfer.
 
 Windows masters advertise "tty-relay@win32.openssh.com" in their hello with
-an empty value. Clients replace console descriptors with pipes and relay
-console I/O locally. A passenger waits for pending console writes before
+an empty value. Clients relay consoles and overlapped disk stdio through pipes.
+The passenger retains the disk file position, including for merged stdout and
+stderr. A passenger waits for pending console writes before
 reporting success. A stalled final drain returns an error. After seeing
 this extension, a client may send:
 
@@ -345,8 +348,9 @@ A client requesting a tty must fall back to a direct connection if the
 master does not advertise this extension.
 
 Windows ControlPersist starts an owned master for ControlMaster=yes or auto.
-It inherits a private argument section, a readiness event and explicit
-startup stdio. Before authentication, the child compares its active configuration,
+It inherits a private argument section, a readiness event, explicit startup
+stdio and, for overlapped disk stdio, a mutex shared with its parent.
+Before authentication, the child compares its active configuration,
 resolved forwarding and identity settings, destination and ControlPath with the
 parent and reserves the first pipe instance. Proxy diagnostics are relayed to
 the passenger during startup. The master releases the passenger's stderr at

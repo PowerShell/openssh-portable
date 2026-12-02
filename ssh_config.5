@@ -764,6 +764,17 @@ used for opportunistic connection sharing include
 at least %h, %p, and %r (or alternatively %C) and be placed in a directory
 that is not writable by other users.
 This ensures that shared connections are uniquely identified.
+.Pp
+On Windows, a filesystem-style
+.Cm ControlPath
+names a local pipe.
+The pipe has its own access control list, independent of the directory's
+permissions.
+Use a distinct path for each destination, for example
+.Pa ~/.ssh/cm-%C .
+An existing master is selected by this path.
+A process that obtains an admitted control handle can use the authenticated
+connection.
 .It Cm ControlPersist
 When used in conjunction with
 .Cm ControlMaster ,
