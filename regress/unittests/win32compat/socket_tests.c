@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/un.h>
+#include <sddl.h>
 #include "misc.h"
 #include "monitor_fdpass.h"
 #include "../test_helper/test_helper.h"
@@ -20,6 +21,8 @@
 #define SMALL_RECV_BUF_SIZE 128
 
 int w32_close_mux_pipe(int, int);
+BOOL w32_mux_token_matches(HANDLE, HANDLE);
+BOOL w32_mux_user_access(HANDLE, PSID);
 
 #pragma warning(disable:4267)
 
@@ -765,6 +768,7 @@ mux_restricted_writer_test(void)
 	TOKEN_GROUPS *groups;
 	HANDLE token, restricted;
 	SID_AND_ATTRIBUTES limit = { 0 };
+	LUID_AND_ATTRIBUTES privilege = { 0 };
 	DWORD n = 0;
 	TEST_START("mux rejects restricted effective pipe identity");
 	ASSERT_INT_NE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY,
@@ -783,10 +787,19 @@ mux_restricted_writer_test(void)
 	ASSERT_INT_NE(CreateRestrictedToken(token, 0, 0, NULL, 0, NULL, 1, &limit,
 	    &restricted), 0);
 	free(groups);
-	CloseHandle(token);
-
+	ASSERT_INT_EQ(w32_mux_token_matches(restricted, token), FALSE);
 	mux_assert_writer_denied(restricted);
 	CloseHandle(restricted);
+
+	/* Removing a privilege does not add a restricting SID. */
+	ASSERT_INT_NE(LookupPrivilegeValueW(NULL, L"SeChangeNotifyPrivilege",
+	    &privilege.Luid), 0);
+	ASSERT_INT_NE(CreateRestrictedToken(token, 0, 0, NULL, 1, &privilege,
+	    0, NULL, &restricted), 0);
+	ASSERT_INT_EQ(IsTokenRestricted(restricted), FALSE);
+	ASSERT_INT_EQ(w32_mux_token_matches(restricted, token), FALSE);
+	CloseHandle(restricted);
+	CloseHandle(token);
 	TEST_DONE();
 }
 
@@ -809,9 +822,60 @@ mux_other_logon_test(void)
 	    sizeof(after), &len), 0);
 	ASSERT_INT_NE(memcmp(&before.AuthenticationId, &after.AuthenticationId,
 	    sizeof(LUID)), 0);
+	ASSERT_INT_EQ(w32_mux_token_matches(other, token), FALSE);
 	mux_assert_writer_denied(other);
 	CloseHandle(other);
 	CloseHandle(token);
+	TEST_DONE();
+}
+
+/* Exercise the identification-level decision directly, independently of
+ * named pipe ACLs, integrity levels or differences in the privilege set. */
+static void
+mux_identification_test(void)
+{
+	typedef LONG (NTAPI *create_lowbox_fn)(PHANDLE, HANDLE, ACCESS_MASK,
+	    PVOID, PSID, ULONG, PSID_AND_ATTRIBUTES, ULONG, HANDLE *);
+	create_lowbox_fn create_lowbox;
+	HANDLE self, lowbox, identity;
+	PSID package;
+	TOKEN_USER *user;
+	DWORD len = 0, container;
+	HANDLE sources[2];
+
+	TEST_START("mux admits ordinary identification tokens and rejects AppContainer identity");
+	ASSERT_INT_NE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE,
+	    &self), 0);
+	GetTokenInformation(self, TokenUser, NULL, 0, &len);
+	ASSERT_INT_NE(len, 0);
+	user = malloc(len);
+	ASSERT_PTR_NE(user, NULL);
+	ASSERT_INT_NE(GetTokenInformation(self, TokenUser, user, len, &len), 0);
+
+	/* This API has no import library. No profile or child process is needed. */
+	create_lowbox = (create_lowbox_fn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+	    "NtCreateLowBoxToken");
+	ASSERT_PTR_NE(create_lowbox, NULL);
+	ASSERT_INT_NE(ConvertStringSidToSidW(L"S-1-15-2-101-102-103-104-105-106-107",
+	    &package), 0);
+	ASSERT_INT_EQ(create_lowbox(&lowbox, self, TOKEN_QUERY | TOKEN_DUPLICATE,
+	    NULL, package, 0, NULL, 0, NULL), 0);
+	LocalFree(package);
+	ASSERT_INT_NE(GetTokenInformation(lowbox, TokenIsAppContainer, &container,
+	    sizeof(container), &len), 0);
+	ASSERT_INT_NE(container, 0);
+	sources[0] = self;
+	sources[1] = lowbox;
+	for (int i = 0; i < 2; i++) {
+		ASSERT_INT_NE(DuplicateTokenEx(sources[i], TOKEN_QUERY, NULL,
+		    SecurityIdentification, TokenImpersonation, &identity), 0);
+		ASSERT_INT_EQ(w32_mux_user_access(identity, user->User.Sid), i == 0);
+		ASSERT_INT_EQ(w32_mux_token_matches(identity, self), i == 0);
+		CloseHandle(identity);
+	}
+	CloseHandle(lowbox);
+	CloseHandle(self);
+	free(user);
 	TEST_DONE();
 }
 
@@ -1033,5 +1097,6 @@ socket_tests()
 	socket_typical_ssh_payload_tests();
 	mux_restricted_writer_test();
 	mux_other_logon_test();
+	mux_identification_test();
 	mux_pipe_tests();
 }

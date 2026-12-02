@@ -1192,72 +1192,89 @@ fdpass_token_info(HANDLE token, TOKEN_INFORMATION_CLASS info_class)
 	return info;
 }
 
-/* A filtered token may have lost privileges or have deny-only groups
- * without any restricting SIDs. Compare the actual grants. Tokens derived
- * from the same logon normally preserve their group and privilege order;
- * fail closed on a different layout. */
-static BOOL
-mux_grants_match(HANDLE peer, HANDLE self)
+/* An identification token can report TokenIsAppContainer == 0 even when
+ * that answer is inconclusive. Require positive access to a private right
+ * granted only to the master user. An AppContainer would also need a grant
+ * to its package or a capability. No impersonation authority is needed. */
+BOOL
+w32_mux_user_access(HANDLE token, PSID user)
 {
-	TOKEN_GROUPS *a = fdpass_token_info(peer, TokenGroups);
-	TOKEN_GROUPS *b = fdpass_token_info(self, TokenGroups);
-	TOKEN_PRIVILEGES *pa = fdpass_token_info(peer, TokenPrivileges);
-	TOKEN_PRIVILEGES *pb = fdpass_token_info(self, TokenPrivileges);
-	BOOL ok = FALSE;
+	struct {
+		ACL acl;
+		BYTE ace[sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
+	} dacl;
+	SECURITY_DESCRIPTOR sd;
+	GENERIC_MAPPING mapping = { 1, 1, 1, 1 };
+	PRIVILEGE_SET privileges;
+	DWORD len = sizeof(privileges), granted;
+	BOOL allowed;
 
-	if (!a || !b || !pa || !pb || a->GroupCount != b->GroupCount ||
-	    pa->PrivilegeCount != pb->PrivilegeCount)
-		goto done;
-	for (DWORD i = 0; i < a->GroupCount; i++)
-		if (a->Groups[i].Attributes != b->Groups[i].Attributes ||
-		    !EqualSid(a->Groups[i].Sid, b->Groups[i].Sid))
-			goto done;
-	for (DWORD i = 0; i < pa->PrivilegeCount; i++)
-		if (memcmp(&pa->Privileges[i].Luid, &pb->Privileges[i].Luid,
-		    sizeof(LUID)) != 0)
-			goto done;
-	ok = TRUE;
-done:
-	free(a);
-	free(b);
-	free(pa);
-	free(pb);
-	return ok;
+	return InitializeAcl(&dacl.acl, sizeof(dacl), ACL_REVISION) &&
+	    AddAccessAllowedAce(&dacl.acl, ACL_REVISION, 1, user) &&
+	    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+	    SetSecurityDescriptorOwner(&sd, user, FALSE) &&
+	    SetSecurityDescriptorGroup(&sd, user, FALSE) &&
+	    SetSecurityDescriptorDacl(&sd, TRUE, &dacl.acl, FALSE) &&
+	    AccessCheck(&sd, token, 1, &mapping, &privileges, &len,
+	    &granted, &allowed) && allowed;
 }
 
-/* Compare logon identity as well as user and UAC state. Restricting SID
- * sets and AppContainer tokens have additional access boundaries. */
+/* Take one snapshot per token for logon, SID attributes, restrictions and
+ * available privileges. A different order fails closed, as before. */
 static BOOL
-mux_token_matches(HANDLE token, HANDLE self)
+mux_grants_match(const TOKEN_GROUPS_AND_PRIVILEGES *a,
+    const TOKEN_GROUPS_AND_PRIVILEGES *b)
+{
+	if (a->RestrictedSidCount || b->RestrictedSidCount ||
+	    memcmp(&a->AuthenticationId, &b->AuthenticationId, sizeof(LUID)) ||
+	    a->SidCount != b->SidCount || a->PrivilegeCount != b->PrivilegeCount)
+		return FALSE;
+	for (DWORD i = 0; i < a->SidCount; i++)
+		if (a->Sids[i].Attributes != b->Sids[i].Attributes ||
+		    !EqualSid(a->Sids[i].Sid, b->Sids[i].Sid))
+			return FALSE;
+	for (DWORD i = 0; i < a->PrivilegeCount; i++)
+		if (memcmp(&a->Privileges[i].Luid, &b->Privileges[i].Luid,
+		    sizeof(LUID)) != 0)
+			return FALSE;
+	return TRUE;
+}
+
+BOOL
+w32_mux_token_matches(HANDLE token, HANDLE self)
 {
 	HANDLE tokens[2] = { token, self };
+	TOKEN_GROUPS_AND_PRIVILEGES *grants[2] = { NULL };
 	TOKEN_USER *users[2] = { NULL };
 	TOKEN_MANDATORY_LABEL *levels[2] = { NULL };
-	TOKEN_STATISTICS stats[2];
 	TOKEN_ELEVATION elevations[2];
+	TOKEN_TYPE peer_type;
 	DWORD len, container;
 	BOOL ok = FALSE;
 
+	/* self is the master's or passenger's process primary token. */
+	if (!GetTokenInformation(token, TokenType, &peer_type, sizeof(peer_type), &len) ||
+	    (peer_type != TokenPrimary && peer_type != TokenImpersonation))
+		return FALSE;
 	for (int i = 0; i < 2; i++) {
-		if (IsTokenRestricted(tokens[i]) ||
-		    !GetTokenInformation(tokens[i], TokenIsAppContainer, &container,
+		if (!GetTokenInformation(tokens[i], TokenIsAppContainer, &container,
 		    sizeof(container), &len) || container ||
+		    (grants[i] = fdpass_token_info(tokens[i],
+		    TokenGroupsAndPrivileges)) == NULL ||
 		    (users[i] = fdpass_token_info(tokens[i], TokenUser)) == NULL ||
 		    (levels[i] = fdpass_token_info(tokens[i], TokenIntegrityLevel)) == NULL ||
-		    !GetTokenInformation(tokens[i], TokenStatistics, &stats[i],
-		    sizeof(stats[i]), &len) ||
 		    !GetTokenInformation(tokens[i], TokenElevation, &elevations[i],
 		    sizeof(elevations[i]), &len))
 			goto done;
 	}
-	ok = EqualSid(users[0]->User.Sid, users[1]->User.Sid) &&
+	ok = (peer_type == TokenPrimary || w32_mux_user_access(token, users[1]->User.Sid)) &&
+	    EqualSid(users[0]->User.Sid, users[1]->User.Sid) &&
 	    EqualSid(levels[0]->Label.Sid, levels[1]->Label.Sid) &&
-	    stats[0].AuthenticationId.LowPart == stats[1].AuthenticationId.LowPart &&
-	    stats[0].AuthenticationId.HighPart == stats[1].AuthenticationId.HighPart &&
 	    elevations[0].TokenIsElevated == elevations[1].TokenIsElevated &&
-	    mux_grants_match(token, self);
+	    mux_grants_match(grants[0], grants[1]);
 done:
 	for (int i = 0; i < 2; i++) {
+		free(grants[i]);
 		free(users[i]);
 		free(levels[i]);
 	}
@@ -1290,7 +1307,7 @@ w32_mux_authenticate(int fd, intptr_t expected_process)
 	if ((proc = OpenProcess(access, FALSE, pid)) == NULL ||
 	    !OpenProcessToken(proc, TOKEN_QUERY, &token) ||
 	    !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self) ||
-	    !mux_token_matches(token, self))
+	    !w32_mux_token_matches(token, self))
 		goto done;
 check_peer:
 	/* Both handles pin their process objects throughout the comparison. */
@@ -1312,7 +1329,7 @@ done:
 }
 
 /* The primary token alone does not describe an impersonating pipe client.
- * Check the effective identity after reading data, before acting on it. */
+ * Check the pipe security context after reading data, before acting on it. */
 int
 w32_mux_check_writer(int fd)
 {
@@ -1335,7 +1352,7 @@ w32_mux_check_writer(int fd)
 	ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
 	if (!RevertToSelf())
 		abort();
-	ok = ok && mux_token_matches(token, self);
+	ok = ok && w32_mux_token_matches(token, self);
 done:
 	if (self) CloseHandle(self);
 	if (token) CloseHandle(token);
