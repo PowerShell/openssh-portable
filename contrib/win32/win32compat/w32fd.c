@@ -1739,6 +1739,30 @@ mux_grants_match(const TOKEN_GROUPS_AND_PRIVILEGES *a,
 	return TRUE;
 }
 
+/* A logon LUID identifies a logon, not a Terminal Services session. The
+ * integrity label alone also omits UIAccess and mandatory policy flags. */
+BOOL
+w32_mux_read_token_policy(HANDLE token, struct w32_mux_token_policy *p)
+{
+	DWORD len;
+
+	return GetTokenInformation(token, TokenSessionId, &p->session_id, sizeof(p->session_id), &len) &&
+	    GetTokenInformation(token, TokenUIAccess, &p->ui_access, sizeof(p->ui_access), &len) &&
+	    GetTokenInformation(token, TokenMandatoryPolicy, &p->mandatory, sizeof(p->mandatory), &len) &&
+	    GetTokenInformation(token, TokenElevation, &p->elevation, sizeof(p->elevation), &len);
+}
+
+BOOL
+w32_mux_token_has_policy(HANDLE token, const struct w32_mux_token_policy *expected)
+{
+	struct w32_mux_token_policy p;
+
+	return w32_mux_read_token_policy(token, &p) &&
+	    p.session_id == expected->session_id && p.ui_access == expected->ui_access &&
+	    p.mandatory.Policy == expected->mandatory.Policy &&
+	    p.elevation.TokenIsElevated == expected->elevation.TokenIsElevated;
+}
+
 BOOL
 w32_mux_token_matches(HANDLE token, HANDLE self)
 {
@@ -1746,14 +1770,15 @@ w32_mux_token_matches(HANDLE token, HANDLE self)
 	TOKEN_GROUPS_AND_PRIVILEGES *grants[2] = { NULL };
 	TOKEN_USER *users[2] = { NULL };
 	TOKEN_MANDATORY_LABEL *levels[2] = { NULL };
-	TOKEN_ELEVATION elevations[2];
+	struct w32_mux_token_policy policy;
 	TOKEN_TYPE peer_type;
 	DWORD len, container;
 	BOOL ok = FALSE;
 
 	/* self is the master's or passenger's process primary token. */
 	if (!GetTokenInformation(token, TokenType, &peer_type, sizeof(peer_type), &len) ||
-	    (peer_type != TokenPrimary && peer_type != TokenImpersonation))
+	    (peer_type != TokenPrimary && peer_type != TokenImpersonation) ||
+	    !w32_mux_read_token_policy(self, &policy) || !w32_mux_token_has_policy(token, &policy))
 		return FALSE;
 	for (int i = 0; i < 2; i++) {
 		if (!GetTokenInformation(tokens[i], TokenIsAppContainer, &container,
@@ -1761,15 +1786,12 @@ w32_mux_token_matches(HANDLE token, HANDLE self)
 		    (grants[i] = fdpass_token_info(tokens[i],
 		    TokenGroupsAndPrivileges)) == NULL ||
 		    (users[i] = fdpass_token_info(tokens[i], TokenUser)) == NULL ||
-		    (levels[i] = fdpass_token_info(tokens[i], TokenIntegrityLevel)) == NULL ||
-		    !GetTokenInformation(tokens[i], TokenElevation, &elevations[i],
-		    sizeof(elevations[i]), &len))
+		    (levels[i] = fdpass_token_info(tokens[i], TokenIntegrityLevel)) == NULL)
 			goto done;
 	}
 	ok = (peer_type == TokenPrimary || w32_mux_user_access(token, users[1]->User.Sid)) &&
 	    EqualSid(users[0]->User.Sid, users[1]->User.Sid) &&
 	    EqualSid(levels[0]->Label.Sid, levels[1]->Label.Sid) &&
-	    elevations[0].TokenIsElevated == elevations[1].TokenIsElevated &&
 	    mux_grants_match(grants[0], grants[1]);
 done:
 	for (int i = 0; i < 2; i++) {

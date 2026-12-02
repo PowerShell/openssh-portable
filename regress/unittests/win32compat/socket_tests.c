@@ -13,6 +13,7 @@
 #include <sddl.h>
 #include "misc.h"
 #include "monitor_fdpass.h"
+#include "misc_internal.h"
 #include "../test_helper/test_helper.h"
 #include "tests.h"
 
@@ -21,8 +22,6 @@
 #define SMALL_RECV_BUF_SIZE 128
 
 int w32_close_mux_pipe(int, int);
-BOOL w32_mux_token_matches(HANDLE, HANDLE);
-BOOL w32_mux_user_access(HANDLE, PSID);
 
 #pragma warning(disable:4267)
 
@@ -804,6 +803,28 @@ mux_restricted_writer_test(void)
 }
 
 static void
+mux_token_policy_test(void)
+{
+	HANDLE self;
+	struct w32_mux_token_policy policy;
+
+	TEST_START("mux admission matches the Windows session and mandatory policy");
+	ASSERT_INT_NE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self), 0);
+	ASSERT_INT_NE(w32_mux_read_token_policy(self, &policy), 0);
+	ASSERT_INT_NE(w32_mux_token_has_policy(self, &policy), 0);
+	policy.session_id ^= 1;
+	ASSERT_INT_EQ(w32_mux_token_has_policy(self, &policy), FALSE);
+	policy.session_id ^= 1;
+	policy.ui_access ^= 1;
+	ASSERT_INT_EQ(w32_mux_token_has_policy(self, &policy), FALSE);
+	policy.ui_access ^= 1;
+	policy.mandatory.Policy ^= TOKEN_MANDATORY_POLICY_NO_WRITE_UP;
+	ASSERT_INT_EQ(w32_mux_token_has_policy(self, &policy), FALSE);
+	CloseHandle(self);
+	TEST_DONE();
+}
+
+static void
 mux_other_logon_test(void)
 {
 	HANDLE token, other;
@@ -1192,6 +1213,7 @@ socket_tests()
 	socket_typical_ssh_payload_tests();
 	mux_restricted_writer_test();
 	mux_other_logon_test();
+	mux_token_policy_test();
 	mux_identification_test();
 	mux_pipe_tests();
 }

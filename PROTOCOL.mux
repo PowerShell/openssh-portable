@@ -297,8 +297,9 @@ instance releases the name. Restart older development masters after upgrading.
 
 The listener grants access to the logon SID (or its service fallback) and
 SYSTEM, rejects remote clients and claims the first instance exclusively.
-Both sides check the account SID, authentication LUID, integrity level,
-elevation, group attributes and available privileges. AppContainer tokens
+Both sides check the account SID, authentication LUID, Windows session ID,
+integrity level and mandatory policy, UIAccess, elevation, group attributes
+and available privileges. AppContainer tokens
 and tokens with restricting SIDs are rejected. After reading a control packet
 the master also checks the security context supplied by the pipe. OpenSSH
 clients request identification with static context tracking: this identifies
