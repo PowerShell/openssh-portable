@@ -468,9 +468,14 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
         }
 
         It "$tC.$tI - a refused forward honors ExitOnForwardFailure on the original master" -skip:$skip {
+            $busy = $null
             try {
                 Start-MuxMaster -MasterLog $logFile | Should Be $true
-                $opts = @('-v', '-S', $controlPath, '-L', "127.0.0.1:${port}:127.0.0.1:$port",
+                # sshd allows address reuse, so reserve our own port for both refusals.
+                $busy = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+                $busy.ExclusiveAddressUse = $true
+                $busy.Start()
+                $opts = @('-v', '-S', $controlPath, '-L', "127.0.0.1:$($busy.LocalEndpoint.Port):127.0.0.1:$port",
                     '-o', 'ProxyCommand=cmd /c exit 1')
                 foreach ($policy in 'no','yes') {
                     ssh @opts -o "ExitOnForwardFailure=$policy" test_target exit 42 2>$stderrFile
@@ -481,7 +486,10 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
                     $stderrFile | Should Contain 'master forward request failed'
                     $stderrFile | Should Not Contain 'Executing proxy command'
                 }
-            } finally { Stop-MuxMaster }
+            } finally {
+                if ($busy) { $busy.Stop() }
+                Stop-MuxMaster
+            }
         }
 
         It "$tC.$tI - retrying a refused remote forward uses the new destination" -skip:$skip {
