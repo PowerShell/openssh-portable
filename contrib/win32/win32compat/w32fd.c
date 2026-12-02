@@ -41,6 +41,7 @@
 #include "inc\sys\un.h"
 #include "inc\utf.h"
 #include "inc\stdio.h"
+#include "inc\stdlib.h"
 
 #include "w32fd.h"
 #include "signal_internal.h"
@@ -74,8 +75,6 @@ handle_io_type(HANDLE h, enum w32_io_type *type)
 	*type = (mode & (0x10 | 0x20)) ? NONSOCK_SYNC_FD : NONSOCK_FD;
 	return TRUE;
 }
-
-HANDLE w32_stdio_mutex;
 
 /* internal table that stores the fd to w32_io mapping*/
 struct w32fd_table {
@@ -191,9 +190,6 @@ fd_table_initialize()
 				pio->handle = copy;
 				break;
 			}
-			if (pio->stdio_disk && !w32_stdio_mutex &&
-			    !(w32_stdio_mutex = CreateMutexW(NULL, FALSE, NULL)))
-				fatal("cannot create redirected stdio mutex");
 		}
 	}
 
@@ -310,8 +306,6 @@ void
 w32posix_done()
 {
 	socketio_done();
-	if (w32_stdio_mutex)
-		CloseHandle(w32_stdio_mutex);
 }
 
 /* Check if the corresponding fd is set blocking */
@@ -692,23 +686,57 @@ w32_open(const char *pathname, int flags, ... /* arg */)
 }
 
 static DWORD
-lock_stdio_position(HANDLE cancel)
+finish_redirected_io(HANDLE h, BOOL ok, OVERLAPPED *ov, HANDLE cancel,
+    DWORD timeout, DWORD *n)
 {
-	HANDLE waits[] = { w32_stdio_mutex, cancel };
-	DWORD wait = WaitForMultipleObjects(cancel ? 2 : 1, waits, FALSE, INFINITE);
+	HANDLE waits[] = { (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1), cancel };
+	DWORD error, wait = WAIT_OBJECT_0;
 
-	if (wait == WAIT_OBJECT_0)
+	if (ok)
 		return ERROR_SUCCESS;
-	if (wait == WAIT_ABANDONED_0) {
-		ReleaseMutex(w32_stdio_mutex);
-		return ERROR_WRITE_FAULT;
+	if ((error = GetLastError()) != ERROR_IO_PENDING)
+		return error;
+	if (cancel || timeout != INFINITE) {
+		wait = WaitForMultipleObjects(cancel ? 2 : 1, waits, FALSE, timeout);
+		if (wait != WAIT_OBJECT_0)
+			CancelIoEx(h, ov);
 	}
-	return wait == WAIT_FAILED ? GetLastError() : ERROR_OPERATION_ABORTED;
+	if (GetOverlappedResult(h, ov, n, TRUE))
+		return ERROR_SUCCESS;
+	error = GetLastError();
+	return wait == WAIT_TIMEOUT && error == ERROR_OPERATION_ABORTED ?
+	    ERROR_TIMEOUT : error;
 }
 
-/* Overlapped disk I/O takes an explicit offset. Use the file object's
- * current position for inherited stdio, including 2>&1 and dup(). The
- * startup child shares this mutex until it drops the inherited streams. */
+/* Serialize cursor updates by independent ssh processes that inherited the
+ * same file. A one-byte lock beyond EOF does not change its length. Bound
+ * contention with other applications that may lock the whole file. */
+static DWORD
+stdio_position_lock(HANDLE h, HANDLE event, BOOL acquire, HANDLE cancel)
+{
+	OVERLAPPED ov = { 0 };
+	DWORD ignored;
+	BOOL ok;
+
+	ov.hEvent = (HANDLE)((uintptr_t)event | 1);
+	ov.OffsetHigh = 0x7fffffff;
+	ov.Offset = 0xfffffffe;
+	ok = acquire ? LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov) :
+	    UnlockFileEx(h, 0, 1, 0, &ov);
+	return finish_redirected_io(h, ok, &ov, cancel, acquire ? 15000 : INFINITE, &ignored);
+}
+
+static ACCESS_MASK
+handle_file_access(HANDLE h)
+{
+	IO_STATUS_BLOCK iosb;
+	ACCESS_MASK access;
+
+	/* FileAccessInformation reports the rights on this particular handle. */
+	return NtQueryInformationFile(h, &iosb, &access, sizeof(access),
+	    (FILE_INFORMATION_CLASS)8) == 0 ? access : 0;
+}
+
 static DWORD
 redirected_io(HANDLE h, BOOL disk, BOOL writing, void *buf, DWORD len,
     HANDLE cancel, DWORD *n)
@@ -716,7 +744,7 @@ redirected_io(HANDLE h, BOOL disk, BOOL writing, void *buf, DWORD len,
 	OVERLAPPED ov = { 0 };
 	HANDLE event;
 	LARGE_INTEGER zero = { 0 }, pos;
-	DWORD error = ERROR_SUCCESS;
+	DWORD error = ERROR_SUCCESS, unlock_error;
 	BOOL ok;
 
 	*n = 0;
@@ -726,26 +754,26 @@ redirected_io(HANDLE h, BOOL disk, BOOL writing, void *buf, DWORD len,
 	 * Deliver this operation only to our event, never to its dispatcher. */
 	ov.hEvent = (HANDLE)((uintptr_t)event | 1);
 	if (disk) {
-		if ((error = lock_stdio_position(cancel)) != ERROR_SUCCESS) {
+		error = stdio_position_lock(h, event, TRUE, cancel);
+		if (error == ERROR_ACCESS_DENIED && writing &&
+		    (handle_file_access(h) & (FILE_APPEND_DATA | FILE_WRITE_DATA)) == FILE_APPEND_DATA) {
+			/* Append-only handles cannot lock a range. The filesystem
+			 * chooses EOF atomically for each write on such a handle. */
+			ov.Offset = ov.OffsetHigh = MAXDWORD;
+			disk = FALSE;
+		} else if (error != ERROR_SUCCESS) {
 			CloseHandle(event);
 			return error;
-		}
-		if (!SetFilePointerEx(h, zero, &pos, FILE_CURRENT)) {
+		} else if (!SetFilePointerEx(h, zero, &pos, FILE_CURRENT)) {
 			error = GetLastError();
 			goto done;
+		} else {
+			ov.Offset = pos.LowPart;
+			ov.OffsetHigh = (DWORD)pos.HighPart;
 		}
-		ov.Offset = pos.LowPart;
-		ov.OffsetHigh = (DWORD)pos.HighPart;
 	}
 	ok = writing ? WriteFile(h, buf, len, n, &ov) : ReadFile(h, buf, len, n, &ov);
-	if (!ok && GetLastError() == ERROR_IO_PENDING) {
-		HANDLE waits[] = { event, cancel };
-		if (cancel && WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0)
-			CancelIoEx(h, &ov);
-		ok = GetOverlappedResult(h, &ov, n, TRUE);
-	}
-	if (!ok) {
-		error = GetLastError();
+	if ((error = finish_redirected_io(h, ok, &ov, cancel, INFINITE, n)) != ERROR_SUCCESS) {
 		if (!writing && error == ERROR_HANDLE_EOF)
 			error = ERROR_SUCCESS;
 	} else if (disk) {
@@ -754,8 +782,11 @@ redirected_io(HANDLE h, BOOL disk, BOOL writing, void *buf, DWORD len,
 			error = GetLastError();
 	}
  done:
-	if (disk)
-		ReleaseMutex(w32_stdio_mutex);
+	if (disk) {
+		unlock_error = stdio_position_lock(h, event, FALSE, NULL);
+		if (!error)
+			error = unlock_error;
+	}
 	CloseHandle(event);
 	return error;
 }
@@ -928,17 +959,24 @@ w32_lseek(int fd, unsigned __int64 offset, int origin)
 	CHECK_FD(fd);
 	if (fd_table.w32_ios[fd]->stdio_disk) {
 		LARGE_INTEGER pos;
-		DWORD error;
+		HANDLE h = fd_table.w32_ios[fd]->handle, event;
+		DWORD error, unlock_error;
 		pos.QuadPart = offset;
 		if (origin != SEEK_SET) {
 			errno = ENOTSUP;
 			return -1;
 		}
-		if ((error = lock_stdio_position(NULL)) == ERROR_SUCCESS) {
-			if (!SetFilePointerEx(fd_table.w32_ios[fd]->handle, pos, NULL, FILE_BEGIN))
+		if (!(event = CreateEventW(NULL, TRUE, FALSE, NULL)))
+			error = GetLastError();
+		else if ((error = stdio_position_lock(h, event, TRUE, NULL)) == ERROR_SUCCESS) {
+			if (!SetFilePointerEx(h, pos, NULL, FILE_BEGIN))
 				error = GetLastError();
-			ReleaseMutex(w32_stdio_mutex);
+			unlock_error = stdio_position_lock(h, event, FALSE, NULL);
+			if (!error)
+				error = unlock_error;
 		}
+		if (event)
+			CloseHandle(event);
 		if (error) {
 			errno = errno_from_Win32Error(error);
 			return -1;
@@ -1436,31 +1474,59 @@ w32_allocate_fd_for_handle(HANDLE h, int type)
 /* A persistent proxy can outlive the first passenger. Give it its own
  * stderr pipe: forward diagnostics during startup, then drain to EOF
  * without keeping the passenger's redirected stderr alive. */
-static HANDLE proxy_stderr_worker, proxy_stderr_stop, proxy_stderr_detached;
-static HANDLE proxy_write_cancel, proxy_read_event;
+struct output_relay {
+	HANDLE worker, stop, detached, cancel, event, input, target;
+	BOOL overlapped, disk;
+	DWORD error;
+};
+static struct output_relay proxy_stderr;
 
 int
-w32_proxy_stderr_is_overlapped(void)
+w32_stdio_is_overlapped(int fd)
 {
-	struct w32_io *pio = fd_table.w32_ios[STDERR_FILENO];
+	struct w32_io *pio = fd_table.w32_ios[fd];
 	enum w32_io_type mode;
 
-	if (!pio || pio->type == SOCK_FD || w32_handle_is_console(pio->handle))
+	if (!pio || pio->type == SOCK_FD)
+		return FALSE;
+	if (FILETYPE(pio) == FILE_TYPE_DISK)
+		return pio->stdio_disk;
+	if (FILETYPE(pio) != FILE_TYPE_PIPE)
 		return FALSE;
 	mode = pio->type;
-	if (FILETYPE(pio) == FILE_TYPE_PIPE)
-		handle_io_type(pio->handle, &mode);
+	handle_io_type(pio->handle, &mode);
 	return mode == NONSOCK_FD;
 }
 
-static DWORD WINAPI
-relay_proxy_stderr(void *arg)
+/* A short-lived control command must finish its write before exiting.
+ * External launchers may associate overlapped pipes with their own IOCP. */
+int
+w32_write_stdio(int fd, void *buf, size_t len)
 {
-	struct w32_io *sink = fd_table.w32_ios[STDERR_FILENO];
-	HANDLE input = arg, target = sink->handle;
-	BOOL overlapped = w32_proxy_stderr_is_overlapped();
-	BOOL disk = sink->stdio_disk;
-	HANDLE waits[] = { proxy_read_event, proxy_stderr_stop };
+	struct w32_io *pio;
+	DWORD n, error = ERROR_SUCCESS;
+
+	CHECK_FD(fd);
+	pio = fd_table.w32_ios[fd];
+	if (w32_handle_is_console(pio->handle))
+		return w32_mux_write(fd, buf, len);
+	if (w32_stdio_is_overlapped(fd))
+		error = redirected_io(pio->handle, pio->stdio_disk, TRUE, buf,
+		    (DWORD)min(len, INT_MAX), NULL, &n);
+	else if (!WriteFile(pio->handle, buf, (DWORD)min(len, INT_MAX), &n, NULL))
+		error = GetLastError();
+	if (error)
+		errno = errno_from_Win32Error(error);
+	return error ? -1 : (int)n;
+}
+
+static DWORD WINAPI
+relay_command_output(void *arg)
+{
+	struct output_relay *relay = arg;
+	HANDLE input = relay->input, target = relay->target;
+	BOOL overlapped = relay->overlapped, disk = relay->disk;
+	HANDLE waits[] = { relay->event, relay->stop };
 	OVERLAPPED ov = { 0 };
 	DWORD len, off, n, remaining = MAXDWORD;
 	char buf[4096];
@@ -1475,7 +1541,8 @@ relay_proxy_stderr(void *arg)
 			break;
 		if (target && remaining == 0) {
 			target = NULL;
-			SetEvent(proxy_stderr_detached);
+			/* The owner can release relay after this signal. */
+			SetEvent(relay->detached);
 		}
 		ResetEvent(ov.hEvent);
 		if (!ReadFile(input, buf, target ? min(sizeof(buf), remaining) :
@@ -1495,15 +1562,21 @@ relay_proxy_stderr(void *arg)
 			break;
 		for (off = 0; target && off < len; off += n) {
 			if (overlapped) {
-				if (redirected_io(target, disk, TRUE, buf + off,
-				    len - off, proxy_write_cancel, &n) != ERROR_SUCCESS)
+				if ((relay->error = redirected_io(target, disk, TRUE,
+				    buf + off, len - off, relay->cancel, &n)) != ERROR_SUCCESS)
 					break;
-			} else if (!WriteFile(target, buf + off, len - off, &n, NULL))
+			} else if (!WriteFile(target, buf + off, len - off, &n, NULL)) {
+				relay->error = GetLastError();
 				break;
-			if (!n)
+			}
+			if (!n) {
+				relay->error = ERROR_WRITE_FAULT;
 				break;
+			}
 		}
-		if (target && remaining != MAXDWORD)
+		if (target && off != len)
+			remaining = 0; /* drain a surviving helper after a sink failure */
+		else if (target && remaining != MAXDWORD)
 			remaining -= len;
 	}
 	CloseHandle(input);
@@ -1511,30 +1584,32 @@ relay_proxy_stderr(void *arg)
 	return 0;
 }
 
-int
-w32_start_proxy_stderr(void)
+static int
+start_output_relay(struct output_relay *relay, int fd)
 {
-	HANDLE input = NULL;
 	int p[2];
 
 	if (make_pipe(p, PIPE_PROXY_STDERR) == -1)
 		return -1;
 	/* The worker owns the overlapped read handle. The proxy receives an
 	 * ordinary synchronous stderr. Neither needs the startup target later. */
-	if (!w32_fd_to_handle(STDERR_FILENO) ||
+	relay->target = w32_fd_to_handle(fd);
+	relay->overlapped = w32_stdio_is_overlapped(fd);
+	relay->disk = relay->target && fd_table.w32_ios[fd]->stdio_disk;
+	if (!relay->target ||
 	    !DuplicateHandle(GetCurrentProcess(), w32_fd_to_handle(p[0]),
-	    GetCurrentProcess(), &input, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
-	    !(proxy_read_event = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
-	    !(proxy_stderr_stop = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
-	    !(proxy_stderr_detached = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
-	    !(proxy_write_cancel = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
-	    !(proxy_stderr_worker = CreateThread(NULL, 0, relay_proxy_stderr,
-	    input, 0, NULL))) {
-		if (input) CloseHandle(input);
-		if (proxy_read_event) CloseHandle(proxy_read_event);
-		if (proxy_stderr_stop) CloseHandle(proxy_stderr_stop);
-		if (proxy_stderr_detached) CloseHandle(proxy_stderr_detached);
-		if (proxy_write_cancel) CloseHandle(proxy_write_cancel);
+	    GetCurrentProcess(), &relay->input, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+	    !(relay->event = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(relay->stop = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(relay->detached = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(relay->cancel = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(relay->worker = CreateThread(NULL, 0, relay_command_output,
+	    relay, 0, NULL))) {
+		if (relay->input) CloseHandle(relay->input);
+		if (relay->event) CloseHandle(relay->event);
+		if (relay->stop) CloseHandle(relay->stop);
+		if (relay->detached) CloseHandle(relay->detached);
+		if (relay->cancel) CloseHandle(relay->cancel);
 		w32_close(p[0]);
 		w32_close(p[1]);
 		return -1;
@@ -1543,27 +1618,41 @@ w32_start_proxy_stderr(void)
 	return p[1];
 }
 
+static DWORD
+finish_output_relay(struct output_relay *relay, BOOL cancel_blocked)
+{
+	HANDLE events[] = { relay->worker, relay->detached };
+
+	if (!relay->worker)
+		return ERROR_SUCCESS;
+	SetEvent(relay->stop);
+	/* The stop event wakes the read. Interrupt a blocked diagnostic write
+	 * if the passenger has stopped consuming its original stderr. */
+	while (WaitForMultipleObjects(2, events, FALSE,
+	    cancel_blocked ? 200 : INFINITE) == WAIT_TIMEOUT) {
+		SetEvent(relay->cancel);
+		CancelSynchronousIo(relay->worker);
+	}
+	CloseHandle(relay->cancel);
+	CloseHandle(relay->stop);
+	CloseHandle(relay->detached);
+	CloseHandle(relay->worker);
+	relay->worker = NULL;
+	return relay->error;
+}
+
+int
+w32_start_proxy_stderr(void)
+{
+	return start_output_relay(&proxy_stderr, STDERR_FILENO);
+}
+
 void
 w32_finish_proxy_stderr(int startup_failed)
 {
-	HANDLE events[] = { proxy_stderr_worker, proxy_stderr_detached };
-
-	if (!proxy_stderr_worker)
-		return;
-	if (startup_failed)
-		WaitForSingleObject(proxy_stderr_worker, 1000);
-	SetEvent(proxy_stderr_stop);
-	/* The stop event wakes the read. Interrupt a blocked diagnostic write
-	 * if the passenger has stopped consuming its original stderr. */
-	while (WaitForMultipleObjects(2, events, FALSE, 200) == WAIT_TIMEOUT) {
-		SetEvent(proxy_write_cancel);
-		CancelSynchronousIo(proxy_stderr_worker);
-	}
-	CloseHandle(proxy_write_cancel);
-	CloseHandle(proxy_stderr_stop);
-	CloseHandle(proxy_stderr_detached);
-	CloseHandle(proxy_stderr_worker);
-	proxy_stderr_worker = NULL;
+	if (proxy_stderr.worker && startup_failed)
+		WaitForSingleObject(proxy_stderr.worker, 1000);
+	(void)finish_output_relay(&proxy_stderr, TRUE);
 }
 
 /*
@@ -2039,6 +2128,106 @@ static LPPROC_THREAD_ATTRIBUTE_LIST build_inherit_handle_attr_list(HANDLE *handl
 		return NULL;
 	}
 	return attr_list;
+}
+
+/* Preserve write order for 2>&1. Duplicates of the same file object may
+ * have different access rights, including append-only vs ordinary write. */
+static BOOL
+same_output_handle(HANDLE a, HANDLE b)
+{
+	typedef BOOL (WINAPI *compare_fn)(HANDLE, HANDLE);
+	compare_fn compare = (compare_fn)(void *)GetProcAddress(
+	    GetModuleHandleW(L"kernelbase.dll"), "CompareObjectHandles");
+	ACCESS_MASK access;
+
+	return compare && compare(a, b) && (access = handle_file_access(a)) != 0 &&
+	    access == handle_file_access(b);
+}
+
+/* Run the same command interpreter as system(), with synchronous pipes for
+ * shell output that would otherwise inherit an overlapped file or pipe. */
+int
+w32_local_command(const char *command)
+{
+	struct output_relay relays[3] = { 0 };
+	HANDLE streams[3] = { NULL }, inherit[3];
+	STARTUPINFOEXW si = { 0 };
+	PROCESS_INFORMATION pi = { 0 };
+	wchar_t *shell = NULL, *args = NULL, *line = NULL;
+	wchar_t fallback[MAX_PATH];
+	const wchar_t *exe;
+	size_t size, count = 0;
+	DWORD status, error;
+	int pipes[3] = { -1, -1, -1 }, ret = -1;
+
+	if (!w32_stdio_is_overlapped(STDOUT_FILENO) &&
+	    !w32_stdio_is_overlapped(STDERR_FILENO))
+		return w32_system(command);
+	_wdupenv_s(&shell, NULL, L"ComSpec");
+	exe = shell;
+	if (!exe || !*exe) {
+		UINT n = GetSystemDirectoryW(fallback, _countof(fallback));
+		if (!n || n >= _countof(fallback) ||
+		    wcscat_s(fallback, _countof(fallback), L"\\cmd.exe") != 0)
+			goto done;
+		exe = fallback;
+	}
+	if (!(args = utf8_to_utf16(command)))
+		goto done;
+	size = wcslen(exe) + wcslen(args) + 8;
+	if (!(line = calloc(size, sizeof(*line))))
+		goto done;
+	swprintf_s(line, size, L"\"%ls\" /c %ls", exe, args);
+	for (int i = 0; i < 3; i++) {
+		HANDLE h = w32_fd_to_handle(i);
+		if (!h)
+			continue;
+		if (i == STDERR_FILENO && pipes[STDOUT_FILENO] != -1 &&
+		    same_output_handle(h, relays[STDOUT_FILENO].target)) {
+			h = w32_fd_to_handle(pipes[STDOUT_FILENO]);
+		} else if (i != STDIN_FILENO && w32_stdio_is_overlapped(i)) {
+			if ((pipes[i] = start_output_relay(&relays[i], i)) == -1)
+				goto done;
+			h = w32_fd_to_handle(pipes[i]);
+		}
+		if (!DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(),
+		    &streams[i], 0, TRUE, DUPLICATE_SAME_ACCESS))
+			goto done;
+		inherit[count++] = streams[i];
+	}
+	si.StartupInfo.cb = sizeof(si);
+	si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+	si.StartupInfo.hStdInput = streams[0];
+	si.StartupInfo.hStdOutput = streams[1];
+	si.StartupInfo.hStdError = streams[2];
+	if (!(si.lpAttributeList = build_inherit_handle_attr_list(inherit, count)) ||
+	    !CreateProcessW(exe, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+	    NULL, NULL, &si.StartupInfo, &pi))
+		goto done;
+	if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+	    GetExitCodeProcess(pi.hProcess, &status))
+		ret = (int)status;
+ done:
+	if (ret == -1)
+		error_f("could not run LocalCommand");
+	for (int i = 0; i < 3; i++) {
+		if (streams[i]) CloseHandle(streams[i]);
+		if (pipes[i] != -1) w32_close(pipes[i]);
+		if ((error = finish_output_relay(&relays[i], FALSE)) != ERROR_SUCCESS) {
+			error_f("writing LocalCommand fd %d: error %lu", i, error);
+			ret = -1;
+		}
+	}
+	if (si.lpAttributeList) {
+		DeleteProcThreadAttributeList(si.lpAttributeList);
+		free(si.lpAttributeList);
+	}
+	if (pi.hThread) CloseHandle(pi.hThread);
+	if (pi.hProcess) CloseHandle(pi.hProcess);
+	free(line);
+	free(args);
+	free(shell);
+	return ret;
 }
 
 /*

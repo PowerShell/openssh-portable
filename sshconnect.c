@@ -268,7 +268,7 @@ ssh_proxy_connect(struct ssh *ssh, const char *host, const char *host_arg,
 
 		int errfd = -1;
 		if (((options.control_persist && options.control_path != NULL) ||
-		    w32_proxy_stderr_is_overlapped()) &&
+		    w32_stdio_is_overlapped(STDERR_FILENO)) &&
 		    (errfd = w32_start_proxy_stderr()) == -1)
 			fatal_f("cannot relay proxy stderr");
 		if (posix_spawn_file_actions_init(&actions) != 0 ||
@@ -1802,7 +1802,7 @@ ssh_local_cmd(const char *args)
 		return (1);
 
 #ifdef WINDOWS
-	return system(args);
+	return w32_local_command(args);
 #endif
 
 	if ((shell = getenv("SHELL")) == NULL || *shell == '\0')

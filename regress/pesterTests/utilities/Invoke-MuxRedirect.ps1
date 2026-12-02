@@ -1,6 +1,7 @@
 # Run in a separate Windows PowerShell process so Pester keeps its own stdio.
 # FileStream redirection through a PowerShell pipeline would create a pipe.
-param([string]$Executable, [string]$OutputFile, [string]$ArgumentsFile, [long]$Offset)
+param([string]$Executable, [string]$OutputFile, [string]$ArgumentsFile, [long]$Offset,
+    [int]$Copies = 1, [uint32]$Access = 0x40000000)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
@@ -19,8 +20,8 @@ public static class MuxRedirect {
         out long position, uint origin);
 }
 '@
-$file = [MuxRedirect]::CreateFile($OutputFile, 0x40000000, 3, [IntPtr]::Zero, 3,
-    0x40000000, [IntPtr]::Zero) # GENERIC_WRITE, OPEN_EXISTING, FILE_FLAG_OVERLAPPED
+$file = [MuxRedirect]::CreateFile($OutputFile, $Access, 3, [IntPtr]::Zero, 3,
+    0x40000000, [IntPtr]::Zero) # OPEN_EXISTING, FILE_FLAG_OVERLAPPED
 try {
     [long]$position = 0
     if ($file.IsInvalid -or -not [MuxRedirect]::SetHandleInformation($file, 1, 1) -or
@@ -35,13 +36,24 @@ try {
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
-    $process = [Diagnostics.Process]::Start($info)
+    $processes = @()
     try {
-        $process.StandardInput.Close()
-        if (-not $process.WaitForExit(30000)) {
-            $process.Kill()
-            throw 'Timed out waiting for SSH with redirected stdio'
+        for ($i = 0; $i -lt $Copies; $i++) {
+            $process = [Diagnostics.Process]::Start($info)
+            $processes += $process
+            $process.StandardInput.Close()
         }
-        exit $process.ExitCode
-    } finally { $process.Dispose() }
+        foreach ($process in $processes) {
+            if (-not $process.WaitForExit(30000)) {
+                throw 'Timed out waiting for SSH with redirected stdio'
+            }
+            if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+        }
+        exit 0
+    } finally {
+        foreach ($process in $processes) {
+            if (-not $process.HasExited) { $process.Kill() }
+            $process.Dispose()
+        }
+    }
 } finally { $file.Dispose() }

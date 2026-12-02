@@ -54,13 +54,14 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
         }
 
         function Invoke-MuxRedirect {
-            param([string]$ClientArguments)
+            param([string]$ClientArguments, [int]$Copies = 1, [int]$Padding = 32768,
+                [uint32]$Access = 0x40000000)
             $prefix = "existing-prefix`r`n"
-            [IO.File]::WriteAllText($stdoutFile, $prefix + (' ' * 32768) + 'existing-tail')
+            [IO.File]::WriteAllText($stdoutFile, $prefix + (' ' * $Padding) + 'existing-tail')
             $argsFile = Join-Path $testDir 'redirect-arguments.txt'
             [IO.File]::WriteAllText($argsFile, $ClientArguments)
             $helper = Join-Path $PSScriptRoot 'utilities\Invoke-MuxRedirect.ps1'
-            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $helper $sshExe $stdoutFile $argsFile $prefix.Length
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $helper $sshExe $stdoutFile $argsFile $prefix.Length $Copies $Access
         }
 
         function Start-MuxMaster
@@ -538,6 +539,64 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
                 $listener.Stop()
                 if ($starter -and -not $starter.WaitForExit(5000)) { $starter.Kill() }
             }
+        }
+
+        It "$tC.$tI - independent passengers sharing an overlapped file retain every byte" -skip:$skip {
+            try {
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                $scriptText = "[Console]::Out.Write('X' * 1048576)"
+                $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($scriptText))
+                $size = 4 * 1048576
+                Invoke-MuxRedirect ('-qn -S "{0}" test_target powershell.exe -NoProfile -EncodedCommand {1}' -f $controlPath, $encoded) 4 $size
+                $LASTEXITCODE | Should Be 0
+                $expected = "existing-prefix`r`n" + ('X' * $size) + 'existing-tail'
+                ([IO.File]::ReadAllText($stdoutFile) -ceq $expected) | Should Be $true
+                # FILE_APPEND_DATA grants append, but no byte-range lock access.
+                Invoke-MuxRedirect ('-qn -S "{0}" test_target echo append-ok' -f $controlPath) -Access 4 -Padding 0
+                $LASTEXITCODE | Should Be 0
+                ([IO.File]::ReadAllText($stdoutFile)).TrimEnd() | Should Be "existing-prefix`r`nexisting-tailappend-ok"
+            } finally { Stop-MuxMaster }
+        }
+
+        It "$tC.$tI - control replies survive overlapped redirection and failed cancel reports failure" -skip:$skip {
+            try {
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                $forward = "127.0.0.1:0:127.0.0.1:$port"
+                foreach ($op in 'conninfo', 'check', 'forward') {
+                    $argsText = '-oControlMaster=yes -S "{0}" -O {1}' -f $controlPath, $op
+                    if ($op -eq 'forward') { $argsText += " -R $forward" }
+                    Invoke-MuxRedirect "$argsText test_target"
+                    $LASTEXITCODE | Should Be 0
+                    $data = [IO.File]::ReadAllText($stdoutFile)
+                    $data.StartsWith("existing-prefix`r`n") | Should Be $true
+                    $data.EndsWith('existing-tail') | Should Be $true
+                    switch ($op) {
+                        'conninfo' { $stdoutFile | Should Contain 'Connection information for' }
+                        'check'    { $stdoutFile | Should Contain '^Master running' }
+                        'forward'  { $stdoutFile | Should Contain '^[1-9][0-9]*\s*$' }
+                    }
+                }
+                ssh -S $controlPath -O cancel -R $forward test_target
+                $LASTEXITCODE | Should Be 0
+                ssh -S $controlPath -O cancel -R $forward test_target 2>$stderrFile
+                $LASTEXITCODE | Should Be 255
+                $stderrFile | Should Contain 'port not forwarded'
+                # A read-only result descriptor must not produce a successful status.
+                Invoke-MuxRedirect ('-S "{0}" -O conninfo test_target' -f $controlPath) -Access 2147483648
+                $LASTEXITCODE | Should Be 255
+            } finally { Stop-MuxMaster }
+        }
+
+        It "$tC.$tI - LocalCommand output reaches overlapped stdio before the session" -skip:$skip {
+            try {
+                foreach ($mode in '-S none', ('-oControlMaster=auto -oControlPersist=30 -S "{0}"' -f $controlPath)) {
+                    Invoke-MuxRedirect ('-qn {0} -oPermitLocalCommand=yes -o "LocalCommand=echo LOCAL-OUT& echo LOCAL-ERR 1>&2" test_target echo REMOTE-OUT' -f $mode)
+                    $LASTEXITCODE | Should Be 0
+                    $data = [IO.File]::ReadAllText($stdoutFile)
+                    $data | Should Match 'LOCAL-OUT\s+LOCAL-ERR\s+REMOTE-OUT'
+                    $data.EndsWith('existing-tail') | Should Be $true
+                }
+            } finally { ssh -S $controlPath -O exit test_target 2>$null }
         }
 
         It "$tC.$tI - proxy diagnostics reach an overlapped stderr file" -skip:$skip {

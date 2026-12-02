@@ -332,8 +332,9 @@ keep its handles open until MUX_S_SESSION_OPENED acknowledges the transfer.
 
 Windows masters advertise "tty-relay@win32.openssh.com" in their hello with
 an empty value. Clients relay consoles and overlapped disk stdio through pipes.
-The passenger retains the disk file position, including for merged stdout and
-stderr. A passenger waits for pending console writes before
+OpenSSH processes sharing an overlapped disk file serialize cursor updates
+with a byte-range lock beyond EOF, including for merged stdout and stderr.
+A passenger waits for pending console writes before
 reporting success. A stalled final drain returns an error. After seeing
 this extension, a client may send:
 
@@ -351,8 +352,8 @@ A client requesting a tty must fall back to a direct connection if the
 master does not advertise this extension.
 
 Windows ControlPersist starts an owned master for ControlMaster=yes or auto.
-It inherits a private argument section, a readiness event, explicit startup
-stdio and, for overlapped disk stdio, a mutex shared with its parent.
+It inherits a private argument section, a readiness event and explicit startup
+stdio. LocalCommand receives synchronous output streams during startup.
 Before authentication, the child compares its active configuration,
 resolved forwarding and identity settings, destination and ControlPath with the
 parent and reserves the first pipe instance. Proxy diagnostics are relayed to

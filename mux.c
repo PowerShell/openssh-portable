@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include "xmalloc.h"
+#include "atomicio.h"
 #include "log.h"
 #include "ssh.h"
 #include "ssh2.h"
@@ -2509,6 +2510,26 @@ mux_client_request_terminate(int fd)
 	muxclient_request_id++;
 }
 
+static void
+mux_client_output(int fd, const char *fmt, ...)
+{
+	va_list ap;
+	char *s;
+	size_t len, written;
+
+	va_start(ap, fmt);
+	len = xvasprintf(&s, fmt, ap);
+	va_end(ap);
+#ifdef WINDOWS
+	written = atomicio(w32_write_stdio, fd, s, len);
+#else
+	written = atomicio(vwrite, fd, s, len);
+#endif
+	free(s);
+	if (written != len)
+		fatal_f("write: %s", strerror(errno));
+}
+
 static int
 mux_client_forward(int fd, int cancel_flag, u_int ftype, struct Forward *fwd)
 {
@@ -2582,7 +2603,7 @@ mux_client_forward(int fd, int cancel_flag, u_int ftype, struct Forward *fwd)
 		    fwd->connect_host ? fwd->connect_host : "",
 		    fwd->connect_port);
 		if (muxclient_command == SSHMUX_COMMAND_FORWARD)
-			fprintf(stdout, "%i\n", fwd->allocated_port);
+			mux_client_output(STDOUT_FILENO, "%i\n", fwd->allocated_port);
 		break;
 	case MUX_S_PERMISSION_DENIED:
 		if ((r = sshbuf_get_cstring(m, &e, NULL)) != 0)
@@ -3288,7 +3309,7 @@ muxclient_request(int sock)
 	case SSHMUX_COMMAND_ALIVE_CHECK:
 		if ((pid = mux_client_request_alive(sock)) == 0)
 			fatal_f("master alive check failed");
-		fprintf(stderr, "Master running (pid=%u)\r\n", pid);
+		mux_client_output(STDERR_FILENO, "Master running (pid=%u)\r\n", pid);
 		exit(0);
 	case SSHMUX_COMMAND_CONNINFO:
 	case SSHMUX_COMMAND_CHANINFO:
@@ -3299,12 +3320,12 @@ muxclient_request(int sock)
 		    "connection" : "channels");
 		if (info == NULL)
 			fatal_f("info request failed");
-		printf("%s", info);
+		mux_client_output(STDOUT_FILENO, "%s", info);
 		exit(0);
 	case SSHMUX_COMMAND_TERMINATE:
 		mux_client_request_terminate(sock);
 		if (options.log_level != SYSLOG_LEVEL_QUIET)
-			fprintf(stderr, "Exit request sent.\r\n");
+			mux_client_output(STDERR_FILENO, "Exit request sent.\r\n");
 		exit(0);
 	case SSHMUX_COMMAND_FORWARD:
 		if (mux_client_forwards(sock, 0) != 0)
@@ -3336,7 +3357,7 @@ muxclient_request(int sock)
 	case SSHMUX_COMMAND_STOP:
 		mux_client_request_stop_listening(sock);
 		if (options.log_level != SYSLOG_LEVEL_QUIET)
-			fprintf(stderr, "Stop listening request sent.\r\n");
+			mux_client_output(STDERR_FILENO, "Stop listening request sent.\r\n");
 		exit(0);
 	case SSHMUX_COMMAND_CANCEL_FWD:
 		if (mux_client_forwards(sock, 1) != 0)

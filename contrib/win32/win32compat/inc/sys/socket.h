@@ -22,7 +22,9 @@
 /*network i/o*/
 int w32_mux_pipe(int *);
 int w32_start_proxy_stderr(void);
-int w32_proxy_stderr_is_overlapped(void);
+int w32_stdio_is_overlapped(int);
+int w32_write_stdio(int, void *, size_t);
+int w32_local_command(const char *);
 void w32_finish_proxy_stderr(int);
 int w32_mux_is_console(int);
 int w32_mux_needs_relay(int);

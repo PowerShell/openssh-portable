@@ -598,7 +598,7 @@ w32_spawn_control_master(const char *target, char *const args[], int command_std
 	wchar_t exe_w[32768], env_entry[96];
 	DWORD arg_size;
 	wchar_t *cmdline_w = NULL, *env = NULL;
-	HANDLE event = NULL, job = NULL, inherited[6] = { NULL };
+	HANDLE event = NULL, job = NULL, inherited[5] = { NULL };
 	STARTUPINFOEXW si;
 	PROCESS_INFORMATION pi;
 	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
@@ -624,10 +624,6 @@ w32_spawn_control_master(const char *target, char *const args[], int command_std
 	swprintf_s(cmdline_w, len + 3, L"\"%ls\"", exe_w);
 	if ((inherited[4] = master_args_section(target, args, &arg_size)) == NULL)
 		goto done;
-	if (w32_stdio_mutex && !DuplicateHandle(GetCurrentProcess(), w32_stdio_mutex,
-	    GetCurrentProcess(), &inherited[5], SYNCHRONIZE | MUTEX_MODIFY_STATE,
-	    TRUE, 0))
-		goto done;
 
 	if ((event = CreateEventW(&sa, TRUE, FALSE, NULL)) == NULL) {
 		error("%s: CreateEvent failed: %d", __func__, GetLastError());
@@ -637,10 +633,9 @@ w32_spawn_control_master(const char *target, char *const args[], int command_std
 	/* the child reads this marker to learn it is the persistent master
 	 * and which event to signal when its control socket is up */
 	swprintf_s(env_entry, _countof(env_entry),
-	    L"" W32_CONTROLPERSIST_ENV L"=%llu,%llu,%llu,%lu",
+	    L"" W32_CONTROLPERSIST_ENV L"=%llu,%llu,%lu",
 	    (unsigned long long)(uintptr_t)event,
-	    (unsigned long long)(uintptr_t)inherited[4],
-	    (unsigned long long)(uintptr_t)inherited[5], arg_size);
+	    (unsigned long long)(uintptr_t)inherited[4], arg_size);
 	if ((env = env_block_set(env_entry)) == NULL) {
 		errno = ENOMEM;
 		goto done;
@@ -680,7 +675,7 @@ w32_spawn_control_master(const char *target, char *const args[], int command_std
 	attr_initialized = 1;
 	if (!UpdateProcThreadAttribute(si.lpAttributeList, 0,
 	    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
-	    inherited[5] ? sizeof(inherited) : 5 * sizeof(*inherited), NULL, NULL))
+	    sizeof(inherited), NULL, NULL))
 		goto done;
 	memset(&limits, 0, sizeof(limits));
 	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -816,7 +811,7 @@ w32_controlpersist_args(int *argc, char ***argv)
 	char **args;
 	size_t len, count = 0;
 	unsigned long long number;
-	HANDLE handles[3];
+	HANDLE handles[2];
 	DWORD size, flags;
 	const char *view;
 	char *copy;
@@ -835,8 +830,6 @@ w32_controlpersist_args(int *argc, char ***argv)
 		if (errno || end == p || *end != ',' || number != (uintptr_t)number)
 			fatal("invalid persistent master handle");
 		p = end + 1;
-		if (i == 2 && handles[i] == NULL)
-			continue; /* no overlapped disk stdio in the parent */
 		if ((intptr_t)handles[i] <= 0 ||
 		    !GetHandleInformation(handles[i], &flags) || !(flags & HANDLE_FLAG_INHERIT) ||
 		    !SetHandleInformation(handles[i], HANDLE_FLAG_INHERIT, 0))
@@ -867,11 +860,6 @@ w32_controlpersist_args(int *argc, char ***argv)
 		p += strlen(p) + 1;
 	}
 	free(marker);
-	if (handles[2] != NULL) {
-		if (w32_stdio_mutex)
-			CloseHandle(w32_stdio_mutex);
-		w32_stdio_mutex = handles[2];
-	}
 	controlpersist_ready_event = handles[0];
 	*argc = (int)count;
 	*argv = args;
