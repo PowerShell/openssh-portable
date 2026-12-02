@@ -239,6 +239,10 @@ const char *kex_default_pk_alg(void);
 char	*ssh_connection_hash(const char *thishost, const char *host,
     const char *portstr, const char *user, const char *jump_host);
 void     clear_forwardings(Options *);
+#ifdef WINDOWS
+void	controlpersist_config_begin(void);
+char	*controlpersist_config_end(const Options *);
+#endif
 void     initialize_options(Options *);
 int      fill_default_options(Options *);
 void	 fill_default_options_for_canonicalization(Options *);

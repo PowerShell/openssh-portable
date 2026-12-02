@@ -355,17 +355,18 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             }
         }
 
-        It "$tC.$tI - changed destination or ControlPath cancels startup before authentication" -skip:$skip {
+        It "$tC.$tI - changed destination, forwarding or authentication policy cancels startup" -skip:$skip {
             Push-Location $testDir
             try {
                 @('@echo off', 'if exist mux-target-seen exit /b 0', 'echo first>mux-target-seen', 'exit /b 1') | Set-Content mux-target.cmd -Encoding ASCII
-                foreach ($setting in 'ControlPath mux-alternate', 'HostName localhost', 'HostKeyAlias test_target') {
+                foreach ($setting in 'ControlPath mux-alternate', 'HostName localhost', 'HostKeyAlias test_target',
+                    'LocalForward 127.0.0.1:4242 127.0.0.1:22', 'StrictHostKeyChecking yes') {
                     Remove-Item -LiteralPath mux-target-seen -ErrorAction SilentlyContinue
                     @('Match exec "mux-target.cmd"', " $setting", 'Host *', ' HostName 127.0.0.1',
                       ' ControlMaster auto', ' ControlPersist 30', ' ControlPath mux-original') | Set-Content mux-target.conf -Encoding ASCII
                     ssh -v -F mux-target.conf -p $port -oBatchMode=yes test_target echo unexpected 2>$stderrFile
                     $LASTEXITCODE | Should Be 255
-                    $stderrFile | Should Contain "destination or ControlPath changed during startup"
+                    $stderrFile | Should Contain "configuration changed during startup"
                     $stderrFile | Should Not Contain "Authenticating to "
                     foreach ($path in 'mux-original', 'mux-alternate') {
                         ssh -S $path -O check test_target 2>$null
@@ -406,6 +407,50 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             } finally {
                 Remove-Item -LiteralPath mux-policy.cmd,mux-policy.conf,mux-policy-seen -ErrorAction SilentlyContinue
                 Pop-Location
+            }
+        }
+
+        It "$tC.$tI - key listing stays local with or without a running master" -skip:$skip {
+            $opts = @("-Z", "-v", "-n", "-F", "NUL", "-oIdentityFile=none", "-oIdentityAgent=none",
+                "-oControlMaster=auto", "-oControlPersist=30", "-S", $controlPath, "127.0.0.1", "echo", "unexpected-session")
+            try {
+                $result = ssh @opts 2>$stderrFile
+                $LASTEXITCODE | Should Be 0
+                @($result | Where-Object { $_ }).Count | Should Be 0
+                ssh -S $controlPath -O check test_target 2>$null
+                $LASTEXITCODE | Should Be 255
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                $result = ssh @opts 2>$stderrFile
+                $LASTEXITCODE | Should Be 0
+                @($result | Where-Object { $_ }).Count | Should Be 0
+                $stderrFile | Should Not Contain "master session id"
+            } finally {
+                Stop-MuxMaster
+            }
+        }
+
+        It "$tC.$tI - a failed startup bind can be retried on the same master" -skip:$skip {
+            $busy = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+            $probe = $null
+            try {
+                $busy.ExclusiveAddressUse = $true
+                $busy.Start()
+                $listenPort = $busy.LocalEndpoint.Port
+                $forward = "127.0.0.1:$($listenPort):127.0.0.1:$port"
+                ssh -oControlMaster=auto -oControlPersist=30 -oExitOnForwardFailure=no -S $controlPath -L $forward test_target echo initial 2>$stderrFile
+                $LASTEXITCODE | Should Be 0
+                $stderrFile | Should Contain "Could not request local forwarding"
+                $busy.Stop()
+                ssh -S $controlPath -O forward -L $forward test_target
+                $LASTEXITCODE | Should Be 0
+                $probe = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $listenPort)
+                $stream = $probe.GetStream()
+                $stream.ReadTimeout = 5000
+                $stream.ReadByte() | Should Be 83 # S in SSH-2.0
+            } finally {
+                if ($probe) { $probe.Close() }
+                $busy.Stop()
+                ssh -S $controlPath -O exit test_target 2>$null
             }
         }
 

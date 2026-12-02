@@ -36,14 +36,23 @@ start_sshd
 start_mux_master()
 {
 	trace "start master, fork to background"
-	${SSH} -Nn2 -MS$CTL -F $OBJ/ssh_config -oSendEnv="_XXX_TEST" somehost \
+	${SSH} -Nn2 -MS$CTL -F $OBJ/ssh_config -oSendEnv="_XXX_TEST" "$@" somehost \
 	    -E $TEST_REGRESS_LOGFILE 2>&1 &
 	# NB. $SSH_PID will be killed by test-exec.sh:cleanup on fatal errors.
 	SSH_PID=$!
 	wait_for_mux_master_ready
 }
 
-start_mux_master
+# The harness sshd already listens here. A failed bind must not be recorded
+# as a live forward or a subsequent mux request will falsely report success.
+busy_forward="127.0.0.1:$PORT:127.0.0.1:$PORT"
+start_mux_master -oExitOnForwardFailure=no -L "$busy_forward"
+$SSH -F "$OBJ/ssh_config" -S "$CTL" -Oforward -L "$busy_forward" otherhost \
+    >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "unbound local forward reported success"
+
+verbose "test $tid: key listing with a live master"
+$SSH -Z -F "$OBJ/ssh_config" -S "$CTL" otherhost exit 42 \
+    >"$COPY" || fail "key listing opened a mux session"
 
 verbose "test $tid: setenv"
 trace "setenv over multiplexed connection"

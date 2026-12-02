@@ -1143,6 +1143,70 @@ process_config_line(Options *options, struct passwd *pw, const char *host,
 }
 
 #define WHITESPACE " \t\r\n"
+#ifdef WINDOWS
+/* A spawned master reparses config. Fingerprint every active directive,
+ * including those selected by Match exec, Include and the final pass. */
+static struct ssh_digest_ctx *config_digest;
+
+void
+controlpersist_config_begin(void)
+{
+	if ((config_digest = ssh_digest_start(SSH_DIGEST_SHA256)) == NULL)
+		fatal_f("ssh_digest_start");
+}
+
+static void
+config_digest_string(const char *s)
+{
+	size_t len = s == NULL ? 0 : strlen(s) + 1;
+	if (ssh_digest_update(config_digest, &len, sizeof(len)) != 0 ||
+	    (len && ssh_digest_update(config_digest, s, len) != 0))
+		fatal_f("ssh_digest_update");
+}
+
+char *
+controlpersist_config_end(const Options *o)
+{
+	u_char digest[32];
+	const struct Forward *lists[] = { o->local_forwards, o->remote_forwards };
+	int counts[] = { o->num_local_forwards, o->num_remote_forwards,
+	    o->num_identity_files, o->num_certificate_files, o->num_user_hostfiles };
+	const char *paths[] = { o->identity_agent, o->forward_agent_sock_path,
+	    o->known_hosts_command, o->sk_provider };
+
+	/* Include values whose resolution depends on the filesystem or
+	 * environment, e.g. -i skips missing files and forwards expand paths. */
+	if (ssh_digest_update(config_digest, counts, sizeof(counts)) != 0)
+		fatal_f("ssh_digest_update");
+	for (size_t k = 0; k < 2; k++) {
+		for (int i = 0; i < counts[k]; i++) {
+			const struct Forward *f = &lists[k][i];
+			int ports[] = { f->listen_port, f->connect_port };
+			if (ssh_digest_update(config_digest, ports, sizeof(ports)) != 0)
+				fatal_f("ssh_digest_update");
+			config_digest_string(f->listen_host);
+			config_digest_string(f->listen_path);
+			config_digest_string(f->connect_host);
+			config_digest_string(f->connect_path);
+		}
+	}
+	for (int i = 0; i < o->num_identity_files; i++)
+		config_digest_string(o->identity_files[i]);
+	for (int i = 0; i < o->num_certificate_files; i++)
+		config_digest_string(o->certificate_files[i]);
+	for (u_int i = 0; i < o->num_user_hostfiles; i++)
+		config_digest_string(o->user_hostfiles[i]);
+	for (size_t i = 0; i < sizeof(paths)/sizeof(paths[0]); i++)
+		config_digest_string(paths[i]);
+
+	if (ssh_digest_final(config_digest, digest, sizeof(digest)) != 0)
+		fatal_f("ssh_digest_final");
+	ssh_digest_free(config_digest);
+	config_digest = NULL;
+	return tohex(digest, sizeof(digest));
+}
+#endif
+
 static int
 process_config_line_depth(Options *options, struct passwd *pw, const char *host,
     const char *original_host, const char *remote_command, char *line,
@@ -1206,6 +1270,16 @@ process_config_line_depth(Options *options, struct passwd *pw, const char *host,
 	}
 	opcode = parse_token(keyword, filename, linenum,
 	    options->ignored_unknown);
+#ifdef WINDOWS
+	if (config_digest && *activep && opcode != oHost && opcode != oMatch &&
+	    opcode != oInclude) {
+		config_digest_string(filename);
+		if (ssh_digest_update(config_digest, &flags, sizeof(flags)) != 0)
+			fatal_f("ssh_digest_update");
+		config_digest_string(keyword);
+		config_digest_string(str);
+	}
+#endif
 	if (argv_split(str, &oac, &oav, 1) != 0) {
 		error("%s line %d: invalid quotes", filename, linenum);
 		return -1;

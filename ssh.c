@@ -188,8 +188,8 @@ static int ssh_session2(struct ssh *, const struct ssh_conn_info *);
 static void load_public_identity_files(const struct ssh_conn_info *);
 static void main_sigchld_handler(int);
 #ifdef WINDOWS
-static int ssh_controlpersist_spawn(struct ssh *, const struct ssh_conn_info *);
-static char *controlpersist_target(const struct ssh_conn_info *);
+static int ssh_controlpersist_spawn(struct ssh *, const struct ssh_conn_info *, char *);
+static char *controlpersist_target(const struct ssh_conn_info *, char *);
 /* ControlPersist spawn/detach primitives, in contrib/win32/win32compat/misc.c */
 char *w32_controlpersist_args(int *, char ***);
 intptr_t w32_spawn_control_master(const char *, char *const args[], int, intptr_t *ready_event,
@@ -669,7 +669,7 @@ main(int ac, char **av)
 #endif /* WINDOWS */
 	struct ssh_conn_info *cinfo = NULL;
 #ifdef WINDOWS
-	char *expected_target, *target;
+	char *expected_target, *target, *config_fingerprint;
 #endif
 
 	/* Ensure that fds 0, 1 and 2 are open or directed to /dev/null */
@@ -732,6 +732,9 @@ main(int ac, char **av)
 	 * set.
 	 */
 	initialize_options(&options);
+#ifdef WINDOWS
+	controlpersist_config_begin();
+#endif
 
 	/*
 	 * Prepare main ssh transport/connection structures
@@ -1710,17 +1713,18 @@ main(int ac, char **av)
 	}
 
 #ifdef WINDOWS
+	config_fingerprint = controlpersist_config_end(&options);
 	if (expected_target != NULL) {
-		target = controlpersist_target(cinfo);
+		target = controlpersist_target(cinfo, config_fingerprint);
 		if (options.control_path == NULL || strcmp(target, expected_target) != 0)
-			fatal("persistent master destination or ControlPath changed during startup");
+			fatal("persistent master configuration changed during startup (destination, ControlPath or policy)");
 		free(target);
 		muxserver_reserve();
 	}
 #endif
 	if (muxclient_command != 0 && options.control_path == NULL)
 		fatal("No ControlPath specified for \"-O\" command");
-	if (options.control_path != NULL) {
+	if (!dump_pubkeys && options.control_path != NULL) {
 		int sock;
 #ifdef WINDOWS
 		/* ProxyCommand=- supplies this invocation's actual transport. */
@@ -1744,7 +1748,7 @@ main(int ac, char **av)
 		 * process keeps control_persist so its idle timeout applies.
 		 */
 		if (options.control_persist && !w32_is_controlpersist_master()) {
-			if (ssh_controlpersist_spawn(ssh, cinfo))
+			if (ssh_controlpersist_spawn(ssh, cinfo, config_fingerprint))
 				goto skip_connect;
 			options.control_persist = 0;
 		}
@@ -1934,6 +1938,9 @@ main(int ac, char **av)
 #endif
 
  skip_connect:
+#ifdef WINDOWS
+	free(config_fingerprint);
+#endif
 	if (addrs != NULL)
 		freeaddrinfo(addrs);
 	exit_status = ssh_session2(ssh, cinfo);
@@ -1952,12 +1959,12 @@ main(int ac, char **av)
 }
 
 #ifdef WINDOWS
-/* Compare the expanded fields independently of the user's ControlPath
+/* Bind the active configuration and expanded target independently of the user's ControlPath
  * template (which need not contain %C). argv_assemble quotes field boundaries. */
 static char *
-controlpersist_target(const struct ssh_conn_info *ci)
+controlpersist_target(const struct ssh_conn_info *ci, char *policy)
 {
-	char *fields[] = { ci->remhost, ci->portstr, ci->remuser,
+	char *fields[] = { policy, ci->remhost, ci->portstr, ci->remuser,
 	    options.host_key_alias ? options.host_key_alias : "",
 	    options.proxy_command ? options.proxy_command : "",
 	    options.control_path ? options.control_path : "" };
@@ -1977,7 +1984,8 @@ controlpersist_target(const struct ssh_conn_info *ci)
  * direct, non-persistent connection). Authentication failures are final.
  */
 static int
-ssh_controlpersist_spawn(struct ssh *ssh, const struct ssh_conn_info *ci)
+ssh_controlpersist_spawn(struct ssh *ssh, const struct ssh_conn_info *ci,
+    char *policy)
 {
 	intptr_t proc, ready_event, startup_job;
 	char *target;
@@ -2000,7 +2008,7 @@ ssh_controlpersist_spawn(struct ssh *ssh, const struct ssh_conn_info *ci)
 	}
 
 	debug_f("starting persistent mux master for %s", options.control_path);
-	target = controlpersist_target(ci);
+	target = controlpersist_target(ci, policy);
 	proc = w32_spawn_control_master(target, saved_av,
 	    options.permit_local_command && options.local_command != NULL,
 	    &ready_event, &startup_job);
@@ -2337,8 +2345,21 @@ ssh_init_forwarding(struct ssh *ssh, char **ifname)
 		    options.local_forwards[i].connect_path :
 		    options.local_forwards[i].connect_host,
 		    options.local_forwards[i].connect_port);
-		success += channel_setup_local_fwd_listener(ssh,
-		    &options.local_forwards[i], &options.fwd_opts);
+		struct Forward *fwd = &options.local_forwards[i];
+		if (channel_setup_local_fwd_listener(ssh, fwd, &options.fwd_opts)) {
+			options.local_forwards[success++] = *fwd;
+		} else {
+			free(fwd->listen_host);
+			free(fwd->listen_path);
+			free(fwd->connect_host);
+			free(fwd->connect_path);
+		}
+	}
+	/* Mux lookups must only find forwards with a live listener. */
+	options.num_local_forwards = success;
+	if (!success) {
+		free(options.local_forwards);
+		options.local_forwards = NULL;
 	}
 	if (i > 0 && success != i && options.exit_on_forward_failure)
 		fatal("Could not request local forwarding.");
