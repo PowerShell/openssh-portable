@@ -800,6 +800,7 @@ mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 		goto fail;
 	}
 	rfwd = &options.remote_forwards[fctx->fid];
+	rfwd->awaiting_reply = 0;
 	debug_f("%s for: listen %d, connect %s:%d",
 	    type == SSH2_MSG_REQUEST_SUCCESS ? "success" : "failure",
 	    rfwd->listen_port, rfwd->connect_path ? rfwd->connect_path :
@@ -808,7 +809,7 @@ mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 		if (rfwd->listen_port == 0) {
 			if ((r = sshpkt_get_u32(ssh, &port)) != 0)
 				fatal_fr(r, "parse port");
-			if (port > 65535) {
+			if (port == 0 || port > 65535) {
 				fatal("Invalid allocated port %u for "
 				    "mux remote forward to %s:%d", port,
 				    rfwd->connect_host, rfwd->connect_port);
@@ -961,6 +962,11 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 		for (i = 0; i < options.num_remote_forwards; i++) {
 			if (!compare_forward(&fwd, options.remote_forwards + i))
 				continue;
+			if (options.remote_forwards[i].awaiting_reply) {
+				reply_error(reply, MUX_S_FAILURE, rid,
+				    "forwarding request pending; retry after confirmation");
+				goto out;
+			}
 			if (fwd.listen_port != 0)
 				goto exists;
 			debug2_f("found allocated port");
@@ -1003,6 +1009,7 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 		fwd.handle = channel_request_remote_forwarding(ssh, &fwd);
 		if (fwd.handle < 0)
 			goto fail;
+		fwd.awaiting_reply = 1;
 		add_remote_forward(&options, &fwd);
 		fctx = xcalloc(1, sizeof(*fctx));
 		fctx->cid = c->self;
@@ -1104,6 +1111,8 @@ mux_master_process_close_fwd(struct ssh *ssh, u_int rid,
 
 	if (found_fwd == NULL)
 		error_reason = "port not forwarded";
+	else if (ftype == MUX_FWD_REMOTE && found_fwd->awaiting_reply)
+		error_reason = "forwarding request pending; retry after confirmation";
 	else if (ftype == MUX_FWD_REMOTE) {
 		/*
 		 * This shouldn't fail unless we confused the host/port
@@ -3179,7 +3188,10 @@ muxclient_connect(const char *path, intptr_t expected_process)
 	case SSHCTL_MASTER_NO:
 		break;
 	default:
-		return -1;
+		if (muxclient_command == SSHMUX_COMMAND_OPEN ||
+		    muxclient_command == SSHMUX_COMMAND_STDIO_FWD)
+			return -1;
+		break; /* an explicit -O command always needs an existing master */
 	}
 
 	memset(&addr, '\0', sizeof(addr));
@@ -3328,7 +3340,7 @@ muxclient_request(int sock)
 		exit(0);
 	case SSHMUX_COMMAND_CANCEL_FWD:
 		if (mux_client_forwards(sock, 1) != 0)
-			error_f("master cancel forward request failed");
+			fatal_f("master cancel forward request failed");
 		exit(0);
 	case SSHMUX_COMMAND_PROXY:
 		mux_client_proxy(sock);
@@ -3342,5 +3354,10 @@ int
 muxclient(const char *path)
 {
 	int fd = muxclient_connect(path, 0);
+
+	/* Only session and stdio passengers may open a direct connection. */
+	if (fd == -1 && muxclient_command != SSHMUX_COMMAND_OPEN &&
+	    muxclient_command != SSHMUX_COMMAND_STDIO_FWD)
+		fatal("Cannot complete multiplexing command on %.100s", path);
 	return fd == -1 ? -1 : muxclient_request(fd);
 }

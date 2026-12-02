@@ -182,6 +182,9 @@ as a unix socket path name.
 A server may reply with a MUX_S_OK, a MUX_S_REMOTE_PORT, a
 MUX_S_PERMISSION_DENIED or a MUX_S_FAILURE.
 
+While a remote listen request awaits confirmation, a duplicate open or
+cancel receives MUX_S_FAILURE. The client can retry after confirmation.
+
 For dynamically allocated listen port the server replies with
 
 	uint32	MUX_S_REMOTE_PORT

@@ -36,6 +36,7 @@ struct Forward {
 	int	  connect_port;		/* Port to connect on connect_host. */
 	char	 *connect_path;		/* Path to connect domain socket. */
 	int	  allocated_port;	/* Dynamically allocated listen port */
+	int	  awaiting_reply;	/* Remote listener requested, not confirmed */
 	int	  handle;		/* Handle for dynamic listen ports */
 };
 

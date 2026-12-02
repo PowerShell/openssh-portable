@@ -516,6 +516,30 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             } finally { ssh -S $controlPath -O exit test_target 2>$null }
         }
 
+        It "$tC.$tI - an unready control pipe cannot turn a check into a login" -skip:$skip {
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+            $starter = $null
+            $connection = $null
+            try {
+                $listener.Start()
+                $accept = $listener.AcceptTcpClientAsync()
+                $starter = Start-MuxClient $sshExe -ArgumentList @('-F', 'NUL', '-n',
+                    '-oControlMaster=auto', '-oControlPersist=10', '-S', ('"{0}"' -f $controlPath),
+                    '-p', $listener.LocalEndpoint.Port, '127.0.0.1')
+                # The startup child has reserved ControlPath and is waiting for the SSH banner.
+                $accept.Wait(10000) | Should Be $true
+                $connection = $accept.Result
+                ssh -F NUL -vv -S $controlPath -oConnectTimeout=1 -O check -o 'ProxyCommand=cmd /c exit 1' 127.0.0.1 2>$stderrFile
+                $LASTEXITCODE | Should Be 255
+                $stderrFile | Should Contain 'master hello exchange failed'
+                $stderrFile | Should Not Contain 'Executing proxy command'
+            } finally {
+                if ($connection) { $connection.Close() }
+                $listener.Stop()
+                if ($starter -and -not $starter.WaitForExit(5000)) { $starter.Kill() }
+            }
+        }
+
         It "$tC.$tI - proxy diagnostics reach an overlapped stderr file" -skip:$skip {
             foreach ($mode in '-S none', ('-S "{0}" -oControlMaster=auto -oControlPersist=5' -f $controlPath)) {
                 Invoke-MuxRedirect ('-F NUL -E "{0}" {1} -oBatchMode=yes -o "ProxyCommand=cmd.exe /d /c echo mux-overlapped-diagnostic 1>&2" 127.0.0.1' -f $logFile, $mode)

@@ -173,6 +173,8 @@ ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
      || fail "connect to remote forwarded port failed"
 ${SSH} -F $OBJ/ssh_config -S $CTL -Ocancel -R $P:localhost:$PORT otherhost \
      || fail "cancel remote forward failed"
+${SSH} -F $OBJ/ssh_config -S $CTL -Ocancel -R $P:localhost:$PORT otherhost \
+     >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "absent remote forward cancelled"
 ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
      && fail "remote forward port still listening"
 
@@ -230,7 +232,45 @@ echo ciphers aes128-ctr >>$OBJ/ssh_config
 # Restart master and test -O stop command with master using -N
 verbose "test $tid: cmd stop"
 trace "restart master, fork to background"
-start_mux_master
+# Pause only this master's transport. Mux control requests remain serviceable
+# while the server's reply to the first forwarding request is held back.
+proxy=$SSH_REGRESS_TMP/forward-proxy
+masterlog=$SSH_REGRESS_TMP/forward-master.log
+cat >"$proxy" <<EOF
+echo \$\$ >"$proxy.pid"
+exec "$NC" 127.0.0.1 $PORT
+EOF
+start_mux_master -vvv -E "$masterlog" -o "ProxyCommand=sh \"$proxy\""
+proxy_pid=$(cat "$proxy.pid") || fatal "missing proxy pid"
+kill -STOP "$proxy_pid" || fatal "could not pause forward confirmation"
+# Bound a failing run even if a control request unexpectedly waits for the reply.
+(sleep 15; kill -CONT "$proxy_pid" 2>/dev/null) &
+watchdog=$!
+fwd=127.0.0.1:0:localhost:$PORT
+${SSH} -F "$OBJ/ssh_config" -S "$CTL" -Oforward -R "$fwd" otherhost \
+    >"$COPY" 2>>"$TEST_REGRESS_LOGFILE" &
+request=$!
+for i in 1 2 3 4 5; do
+	grep 'request remote forward 127.0.0.1:0' "$masterlog" >/dev/null && break
+	sleep 1
+done
+for op in forward cancel; do
+	${SSH} -E "$proxy.$op.log" -F "$OBJ/ssh_config" -S "$CTL" \
+	    -O"$op" -R "$fwd" otherhost >"$proxy.result" \
+	    && fail "$op succeeded before confirmation"
+	grep 'request pending' "$proxy.$op.log" >/dev/null || fail "$op missed pending forward"
+done
+kill -CONT "$proxy_pid"
+kill "$watchdog" 2>/dev/null
+wait "$watchdog" 2>/dev/null
+wait "$request" || fail "original remote forward failed"
+allocated=$(cat "$COPY")
+case "$allocated" in ''|0|*[!0-9]*) fail "invalid allocated port: $allocated";; esac
+again=$(${SSH} -F "$OBJ/ssh_config" -S "$CTL" -Oforward -R "$fwd" otherhost) \
+    || fail "confirmed forward could not be reused"
+test "$again" = "$allocated" || fail "confirmed port changed"
+${SSH} -F "$OBJ/ssh_config" -S "$CTL" -Ocancel -R "$fwd" otherhost \
+    || fail "confirmed forward could not be cancelled"
 
 verbose "test $tid: cmd conninfo algos"
 conninfo=`${SSH} -F $OBJ/ssh_config -S $CTL -Oconninfo otherhost` \

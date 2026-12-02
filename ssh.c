@@ -2162,6 +2162,7 @@ ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 	if (rctx->fid < 0 || rctx->fid >= options.num_remote_forwards)
 		fatal_f("invalid forwarding ID %d", rctx->fid);
 	rfwd = &options.remote_forwards[rctx->fid];
+	rfwd->awaiting_reply = 0;
 	freezero(rctx, sizeof(*rctx));
 
 	/* XXX verbose() on failure? */
@@ -2176,7 +2177,7 @@ ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 		if (type == SSH2_MSG_REQUEST_SUCCESS) {
 			if ((r = sshpkt_get_u32(ssh, &port)) != 0)
 				fatal_fr(r, "parse packet");
-			if (port > 65535) {
+			if (port == 0 || port > 65535) {
 				error("Invalid allocated port %u for remote "
 				    "forward to %s:%d", port,
 				    rfwd->connect_host, rfwd->connect_port);
@@ -2371,6 +2372,7 @@ ssh_init_forwarding(struct ssh *ssh, char **ifname)
 		if ((options.remote_forwards[i].handle =
 		    channel_request_remote_forwarding(ssh,
 		    &options.remote_forwards[i])) >= 0) {
+			options.remote_forwards[i].awaiting_reply = 1;
 			rctx = xcalloc(1, sizeof(*rctx));
 			rctx->fid = i;
 			client_register_global_confirm(

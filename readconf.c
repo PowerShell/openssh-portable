@@ -426,6 +426,7 @@ add_remote_forward(Options *options, const struct Forward *newfwd)
 	fwd->connect_path = newfwd->connect_path;
 	fwd->handle = newfwd->handle;
 	fwd->allocated_port = 0;
+	fwd->awaiting_reply = newfwd->awaiting_reply;
 }
 
 void
