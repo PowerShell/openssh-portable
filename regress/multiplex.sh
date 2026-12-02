@@ -46,9 +46,11 @@ start_mux_master()
 # The harness sshd already listens here. A failed bind must not be recorded
 # as a live forward or a subsequent mux request will falsely report success.
 busy_forward="127.0.0.1:$PORT:127.0.0.1:$PORT"
-start_mux_master -oExitOnForwardFailure=no -L "$busy_forward"
+start_mux_master -oExitOnForwardFailure=no -L "$busy_forward" -R "$busy_forward"
 $SSH -F "$OBJ/ssh_config" -S "$CTL" -Oforward -L "$busy_forward" otherhost \
     >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "unbound local forward reported success"
+$SSH -F "$OBJ/ssh_config" -S "$CTL" -Oforward -R "$busy_forward" otherhost \
+    >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "unbound remote forward reported success"
 
 verbose "test $tid: key listing with a live master"
 $SSH -Z -F "$OBJ/ssh_config" -S "$CTL" otherhost exit 42 \
@@ -154,6 +156,10 @@ ${SSH} -F $OBJ/ssh_config -S $CTL -Oforward -L $P:localhost:$PORT otherhost \
 sleep 1  # XXX remove once race fixed
 ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
      || fail "connect to local forward port failed"
+# This local listener occupies the remote bind address on the loopback test
+# server. The later remote forward to $PORT must use its new destination.
+${SSH} -F $OBJ/ssh_config -S $CTL -Oforward -R $P:localhost:1 otherhost \
+     >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "occupied remote port reported success"
 ${SSH} -F $OBJ/ssh_config -S $CTL -Ocancel -L $P:localhost:$PORT otherhost \
      || fail "cancel local forward failed"
 ${SSH} -F $OBJ/ssh_config -p$P otherhost true \

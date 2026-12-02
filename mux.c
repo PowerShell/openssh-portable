@@ -109,6 +109,7 @@ static Channel *mux_listener_channel = NULL;
 
 struct mux_master_state {
 	int hello_rcvd;
+	struct mux_channel_confirm_ctx *pending_forward;
 	/* last window size received from the mux client (MUX_C_WINSIZE) */
 	struct winsize ws;
 	int ws_valid;
@@ -782,6 +783,7 @@ static void
 mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 {
 	struct mux_channel_confirm_ctx *fctx = ctxt;
+	struct mux_master_state *state;
 	char *failmsg = NULL;
 	struct Forward *rfwd;
 	Channel *c;
@@ -789,11 +791,6 @@ mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 	u_int port;
 	int r;
 
-	if ((c = channel_by_id(ssh, fctx->cid)) == NULL) {
-		/* no channel for reply */
-		error_f("unknown channel");
-		return;
-	}
 	if ((out = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new");
 	if (fctx->fid >= options.num_remote_forwards ||
@@ -833,8 +830,6 @@ mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 		}
 		goto out;
 	} else {
-		if (rfwd->listen_port == 0)
-			channel_update_permission(ssh, rfwd->handle, -1);
 		if (rfwd->listen_path != NULL)
 			xasprintf(&failmsg, "remote port forwarding failed for "
 			    "listen path %s", rfwd->listen_path);
@@ -847,23 +842,22 @@ mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 		    rfwd->connect_path ? rfwd->connect_path :
 		    rfwd->connect_host, rfwd->connect_port);
 
-		free(rfwd->listen_host);
-		free(rfwd->listen_path);
-		free(rfwd->connect_host);
-		free(rfwd->connect_path);
-		memset(rfwd, 0, sizeof(*rfwd));
+		channel_remove_failed_remote_forward(ssh, rfwd);
 	}
  fail:
 	error_f("%s", failmsg);
 	reply_error(out, MUX_S_FAILURE, fctx->rid, failmsg);
 	free(failmsg);
  out:
-	if ((r = sshbuf_put_stringb(c->output, out)) != 0)
-		fatal_fr(r, "enqueue");
+	if ((c = channel_by_id(ssh, fctx->cid)) != NULL &&
+	    c->type == SSH_CHANNEL_MUX_CLIENT && (state = c->mux_ctx) != NULL &&
+	    state->pending_forward == fctx) {
+		if ((r = sshbuf_put_stringb(c->output, out)) != 0)
+			fatal_fr(r, "enqueue");
+		state->pending_forward = NULL;
+		c->mux_pause = 0;
+	}
 	sshbuf_free(out);
-	if (c->mux_pause <= 0)
-		fatal_f("mux_pause %d", c->mux_pause);
-	c->mux_pause = 0; /* start processing messages again */
 	free(fctx);
 }
 
@@ -1004,6 +998,7 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 		freefwd = 0;
 	} else {
 		struct mux_channel_confirm_ctx *fctx;
+		struct mux_master_state *state = c->mux_ctx;
 
 		fwd.handle = channel_request_remote_forwarding(ssh, &fwd);
 		if (fwd.handle < 0)
@@ -1013,6 +1008,7 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 		fctx->cid = c->self;
 		fctx->rid = rid;
 		fctx->fid = options.num_remote_forwards - 1;
+		state->pending_forward = fctx;
 		client_register_global_confirm(mux_confirm_remote_forward,
 		    fctx);
 		freefwd = 0;

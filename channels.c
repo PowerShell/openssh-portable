@@ -4690,6 +4690,19 @@ channel_update_permission(struct ssh *ssh, int idx, int newport)
 	}
 }
 
+/* Undo both records created for a refused remote listener. Keep the array
+ * slot stable for confirmations of other outstanding forwarding requests. */
+void
+channel_remove_failed_remote_forward(struct ssh *ssh, struct Forward *fwd)
+{
+	channel_update_permission(ssh, fwd->handle, -1);
+	free(fwd->listen_host);
+	free(fwd->listen_path);
+	free(fwd->connect_host);
+	free(fwd->connect_path);
+	memset(fwd, 0, sizeof(*fwd));
+}
+
 /* Try to start non-blocking connect to next host in cctx list */
 static int
 connect_next(struct channel_connect *cctx)

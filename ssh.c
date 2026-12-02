@@ -2182,8 +2182,6 @@ ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 				    rfwd->connect_host, rfwd->connect_port);
 				/* Ensure failure processing runs below */
 				type = SSH2_MSG_REQUEST_FAILURE;
-				channel_update_permission(ssh,
-				    rfwd->handle, -1);
 			} else {
 				rfwd->allocated_port = (int)port;
 				logit("Allocated port %u for remote "
@@ -2194,8 +2192,6 @@ ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 				channel_update_permission(ssh,
 				    rfwd->handle, rfwd->allocated_port);
 			}
-		} else {
-			channel_update_permission(ssh, rfwd->handle, -1);
 		}
 	}
 
@@ -2215,17 +2211,7 @@ ssh_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 				logit("Warning: remote port forwarding failed "
 				    "for listen port %d", rfwd->listen_port);
 		}
-#ifdef WINDOWS
-		if (w32_is_controlpersist_master()) {
-			if (rfwd->listen_port != 0)
-				channel_update_permission(ssh, rfwd->handle, -1);
-			free(rfwd->listen_host);
-			free(rfwd->listen_path);
-			free(rfwd->connect_host);
-			free(rfwd->connect_path);
-			memset(rfwd, 0, sizeof(*rfwd));
-		}
-#endif
+		channel_remove_failed_remote_forward(ssh, rfwd);
 	}
 	forwarding_success(ssh);
 }

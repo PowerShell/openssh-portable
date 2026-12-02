@@ -454,6 +454,33 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             }
         }
 
+        It "$tC.$tI - retrying a refused remote forward uses the new destination" -skip:$skip {
+            $busy = $null
+            $probe = $null
+            try {
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                # Create the reservation after the master so it cannot inherit the socket.
+                $busy = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+                $busy.ExclusiveAddressUse = $true
+                $busy.Start()
+                $listenPort = $busy.LocalEndpoint.Port
+                $endpoint = "127.0.0.1:$($listenPort)"
+                ssh -S $controlPath -O forward -R "${endpoint}:127.0.0.1:1" test_target 2>$stderrFile
+                $LASTEXITCODE | Should Be 255
+                $busy.Stop()
+                ssh -S $controlPath -O forward -R "${endpoint}:127.0.0.1:$port" test_target
+                $LASTEXITCODE | Should Be 0
+                $probe = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $listenPort)
+                $stream = $probe.GetStream()
+                $stream.ReadTimeout = 5000
+                $stream.ReadByte() | Should Be 83 # SSH banner from the retried destination
+            } finally {
+                if ($probe) { $probe.Close() }
+                if ($busy) { $busy.Stop() }
+                Stop-MuxMaster
+            }
+        }
+
         It "$tC.$tI - proxy diagnostics reach the passenger on startup failure" -skip:$skip {
             ssh -F NUL -S $controlPath -oControlMaster=auto -oControlPersist=30 -oBatchMode=yes -oConnectTimeout=3 -o "ProxyCommand=cmd.exe /d /c echo mux-proxy-diagnostic 1>&2" 127.0.0.1 2>$stderrFile
             $LASTEXITCODE | Should Be 255
