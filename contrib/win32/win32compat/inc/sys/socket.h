@@ -23,6 +23,8 @@
 int w32_mux_pipe(int *);
 int w32_start_proxy_stderr(void);
 void w32_finish_proxy_stderr(int);
+int w32_mux_is_console(int);
+int w32_mux_write(int, const void *, size_t);
 int w32_mux_socket(int);
 int w32_mux_listener(const char *);
 int w32_mux_authenticate(int, intptr_t);

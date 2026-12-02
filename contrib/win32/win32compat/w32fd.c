@@ -643,6 +643,64 @@ w32_read(int fd, void *dst, size_t max)
 	return fileio_read(fd_table.w32_ios[fd], dst, max);
 }
 
+BOOL
+w32_handle_is_console(HANDLE h)
+{
+	DWORD mode, written;
+
+	/* GetConsoleMode requires read access. CMD can open CONOUT$ write-only. */
+	return h && GetFileType(h) == FILE_TYPE_CHAR &&
+	    (GetConsoleMode(h, &mode) || WriteConsoleW(h, L"", 0, &written, NULL));
+}
+
+int
+w32_mux_is_console(int fd)
+{
+	return w32_handle_is_console(w32_fd_to_handle(fd));
+}
+
+/* A mux channel must retain its buffer until Windows has actually written
+ * it. Otherwise channel EOF can close a still-blocked output on the master
+ * thread, and a passenger can exit before its last console write completes. */
+int
+w32_mux_write(int fd, const void *buf, size_t len)
+{
+	struct w32_io *pio;
+	int n;
+
+	CHECK_FD(fd);
+	pio = fd_table.w32_ios[fd];
+	if (len == 0)
+		return 0;
+	if (!pio->mux_write_unreported) {
+		n = fileio_write(pio, buf, len);
+		if (n <= 0)
+			return n;
+		pio->mux_write_unreported = n;
+	}
+	if (pio->write_details.pending) {
+		errno = EAGAIN;
+		return -1;
+	}
+	if (pio->write_details.error ||
+	    pio->mux_write_unreported <= pio->write_details.remaining) {
+		DWORD error = pio->write_details.error;
+		if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+		    error == ERROR_PIPE_NOT_CONNECTED)
+			errno = EPIPE;
+		else
+			errno = error ? errno_from_Win32Error(error) : EIO;
+		pio->write_details.error = 0;
+		pio->mux_write_unreported = 0;
+		return -1;
+	}
+	n = (int)min(len, pio->mux_write_unreported - pio->write_details.remaining);
+	pio->mux_write_unreported -= n;
+	if (pio->mux_write_unreported == pio->write_details.remaining)
+		pio->mux_write_unreported = 0;
+	return n;
+}
+
 int
 w32_write(int fd, const void *buf, size_t max)
 {
@@ -651,6 +709,8 @@ w32_write(int fd, const void *buf, size_t max)
 	if (fd_table.w32_ios[fd]->type == SOCK_FD)
 		return socketio_send(fd_table.w32_ios[fd], buf, max, 0);
 
+	if (fd_table.w32_ios[fd]->mux_pipe_stdio)
+		return w32_mux_write(fd, buf, max);
 	return fileio_write_wrapper(fd_table.w32_ios[fd], buf, max);
 }
 
@@ -739,6 +799,29 @@ w32_fdopen(int fd, const char *mode)
 	return fileio_fdopen(fd_table.w32_ios[fd], mode);
 }
 
+/* Detached from the descriptor table, still owned by the completion APC.
+ * Retry synchronous cancellation: the worker may not yet be in WriteFile. */
+static struct w32_io *abandoned_writes;
+
+static void
+reap_abandoned_writes(void)
+{
+	struct w32_io **link = &abandoned_writes, *pio;
+
+	while ((pio = *link) != NULL) {
+		if (pio->write_details.pending) {
+			if (pio->type == NONSOCK_SYNC_FD)
+				CancelSynchronousIo(pio->write_overlapped.hEvent);
+			else
+				CancelIoEx(pio->handle, &pio->write_overlapped);
+			link = &pio->next_abandoned;
+		} else {
+			*link = pio->next_abandoned;
+			fileio_close(pio);
+		}
+	}
+}
+
 int
 w32_close(int fd)
 {
@@ -754,6 +837,15 @@ w32_close(int fd)
 	debug4("close - io:%p, type:%d, fd:%d, table_index:%d", pio, pio->type, fd,
 		pio->table_index);
 	
+	if (pio->mux_pipe_stdio && pio->write_details.pending) {
+		/* Completed writes are acknowledged before normal channel close.
+		 * A pending write here belongs to a channel that was abandoned. */
+		fd_table_clear(fd);
+		pio->next_abandoned = abandoned_writes;
+		abandoned_writes = pio;
+		reap_abandoned_writes();
+		return 0;
+	}
 	if (pio->type == SOCK_FD)
 		r = socketio_close(pio);
 	else
@@ -926,6 +1018,8 @@ w32_select(int fds, w32_fd_set* readfds, w32_fd_set* writefds, w32_fd_set* excep
 	if (0 != wait_for_any_event(NULL, 0, 0))
 		return -1;
 
+	reap_abandoned_writes();
+
 	/* see if any io is ready */
 	for (i = 0; i < fds; i++) {
 		if (readfds && FD_ISSET(i, readfds)) {
@@ -961,9 +1055,12 @@ w32_select(int fds, w32_fd_set* readfds, w32_fd_set* writefds, w32_fd_set* excep
 			else
 				time_rem = INFINITE;
 
+			if (abandoned_writes)
+				time_rem = min(time_rem, 50);
 			if (0 != wait_for_any_event(events, num_events, (DWORD)time_rem))
 				return -1;
 
+			reap_abandoned_writes();
 			/* check on fd status */
 			out_ready_fds = 0;
 			for (int i = 0; i < fds; i++) {
@@ -1523,20 +1620,38 @@ fdpass_io(int sock, char* buf, int len, BOOL do_write)
 	return 0;
 }
 
+/* Winsock sockets also report FILE_TYPE_PIPE. Require the underlying
+ * named/anonymous pipe object on both sides of DuplicateHandle. */
+static BOOL
+mux_stdio_handle(HANDLE handle, DWORD *type)
+{
+	DWORD flags, pid;
+
+	*type = GetFileType(handle);
+	return *type == FILE_TYPE_DISK ||
+	    (*type == FILE_TYPE_PIPE &&
+	    (GetNamedPipeInfo(handle, &flags, NULL, NULL, NULL) ||
+	    /* Outbound-only server handles may lack FILE_READ_ATTRIBUTES. */
+	    GetNamedPipeServerProcessId(handle, &pid))) ||
+	    (*type == FILE_TYPE_CHAR && !w32_handle_is_console(handle));
+}
+
 int
 w32_fdpass_send(int sock, int fd)
 {
 	struct w32_fdpass_msg msg;
 	struct w32_io* pio;
 
+	DWORD filetype;
+
 	CHECK_FD(sock);
 	CHECK_FD(fd);
 
 	pio = fd_table.w32_ios[fd];
-	if (pio->type == SOCK_FD) {
+	if (pio->type == SOCK_FD || !mux_stdio_handle(pio->handle, &filetype)) {
 		/* would need WSADuplicateSocket with receiver pid */
 		errno = ENOTSUP;
-		error("fdpass - passing socket fds is not supported");
+		error("fdpass - unsupported stdio handle");
 		return -1;
 	}
 
@@ -1558,7 +1673,7 @@ w32_mux_recv_fd(int sock, int control)
 {
 	struct w32_fdpass_msg msg;
 	HANDLE src_proc = NULL, dup = NULL;
-	DWORD filetype, mode;
+	DWORD filetype;
 	int fd = -1, type;
 
 	CHECK_FD(sock);
@@ -1596,9 +1711,7 @@ w32_mux_recv_fd(int sock, int control)
 		errno = EPERM;
 		return -1;
 	}
-	filetype = GetFileType(dup);
-	if ((filetype != FILE_TYPE_DISK && filetype != FILE_TYPE_PIPE &&
-	    filetype != FILE_TYPE_CHAR) || GetConsoleMode(dup, &mode)) {
+	if (!mux_stdio_handle(dup, &filetype)) {
 		CloseHandle(dup);
 		errno = ENOTSUP;
 		return -1;
@@ -1618,6 +1731,7 @@ w32_mux_recv_fd(int sock, int control)
 		CloseHandle(dup);
 		return -1;
 	}
+	fd_table.w32_ios[fd]->mux_pipe_stdio = filetype == FILE_TYPE_PIPE;
 	debug3("fdpass - received handle:%p from pid:%d as fd:%d type:%d",
 	    dup, msg.pid, fd, type);
 	return fd;

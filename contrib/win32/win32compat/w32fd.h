@@ -95,6 +95,9 @@ struct w32_io {
 	enum w32_io_type type;		/*hanldle type*/
 	HANDLE mux_peer;		/* pinned until this endpoint closes */
 	DWORD mux_timeout_ms;		/* nonzero only for mux endpoints */
+	BOOL mux_pipe_stdio;		/* pipe imported for a passenger */
+	size_t mux_write_unreported;	/* bytes queued by w32_mux_write */
+	struct w32_io *next_abandoned;	/* main-thread cancellation list */
 	LONG closing;			/* synchronous reader cancellation */
 	DWORD fd_flags;			/*fd flags from POSIX*/
 	DWORD fd_status_flags;		/*fd status flags from POSIX*/

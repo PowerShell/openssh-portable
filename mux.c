@@ -254,8 +254,16 @@ mux_master_control_cleanup_cb(struct ssh *ssh, int cid, int force, void *unused)
 		} else {
 			if (sc->istate == CHAN_INPUT_OPEN)
 				chan_read_failed(ssh, sc);
-			if (sc->ostate == CHAN_OUTPUT_OPEN)
+			if (sc->ostate == CHAN_OUTPUT_OPEN
+#ifdef WINDOWS
+			    || sc->ostate == CHAN_OUTPUT_WAIT_DRAIN
+#endif
+			    )
 				chan_write_failed(ssh, sc);
+#ifdef WINDOWS
+			/* No passenger remains to consume queued extended output. */
+			channel_close_fd(ssh, sc, &sc->efd);
+#endif
 		}
 	}
 	channel_cancel_cleanup(ssh, c->self);
@@ -1881,6 +1889,7 @@ struct mux_relay_ent {
 	int console_flags;	/* saved F_GETFL, restored on every return path */
 	int local_pipe;		/* our end of the substitute pipe (owned) */
 	int passed;		/* pipe end handed to the master (-1 if none) */
+	int io_failed;		/* output could not be delivered */
 	int rd_done;		/* source (console or pipe) hit EOF */
 	int pipe_closed;	/* local_pipe has been closed */
 	char buf[MUX_RELAY_BUF];
@@ -1917,8 +1926,8 @@ mux_client_send_winsize(int fd)
 	struct winsize ws;
 	int r;
 
-	if ((!isatty(STDIN_FILENO) && !isatty(STDOUT_FILENO) &&
-	    !isatty(STDERR_FILENO)) || w32_get_console_winsize(&ws) == -1)
+	if ((!w32_mux_is_console(STDIN_FILENO) && !w32_mux_is_console(STDOUT_FILENO) &&
+	    !w32_mux_is_console(STDERR_FILENO)) || w32_get_console_winsize(&ws) == -1)
 		return;
 	if (muxclient_size_sent && memcmp(&ws, &last_ws, sizeof(ws)) == 0)
 		return;
@@ -1967,7 +1976,7 @@ mux_relay_prepare(struct mux_relay *r, int nfds, int passed_fd[3])
 	for (i = 0; i < nfds; i++) {
 		struct mux_relay_ent *e = &r->ent[i];
 
-		if (!isatty(i))
+		if (!w32_mux_is_console(i))
 			continue;
 		if ((flags = fcntl(i, F_GETFL, 0)) == -1) {
 			mux_relay_close_all(r);
@@ -2056,8 +2065,10 @@ mux_relay_fill(struct mux_relay_ent *e)
 		e->buf_len += n;
 	else if (n == 0)
 		e->rd_done = 1;			/* EOF */
-	else if (errno != EAGAIN && errno != EINTR)
-		e->rd_done = 1;			/* broken pipe counts as EOF */
+	else if (errno != EAGAIN && errno != EINTR) {
+		e->rd_done = 1;
+		e->io_failed = !e->is_input && errno != EPIPE;
+	}
 }
 
 /* Write buffered bytes out to the destination fd. */
@@ -2067,7 +2078,8 @@ mux_relay_flush(struct mux_relay_ent *e)
 	ssize_t n;
 
 	while (e->buf_len > 0) {
-		n = write(MUX_RELAY_WR(e), e->buf, e->buf_len);
+		n = e->is_input ? write(e->local_pipe, e->buf, e->buf_len) :
+		    w32_mux_write(e->console_fd, e->buf, e->buf_len);
 		if (n > 0) {
 			memmove(e->buf, e->buf + n, e->buf_len - n);
 			e->buf_len -= n;
@@ -2075,6 +2087,7 @@ mux_relay_flush(struct mux_relay_ent *e)
 		}
 		if (n == -1 && (errno == EAGAIN || errno == EINTR))
 			return;			/* retry next poll */
+		e->io_failed = !e->is_input;
 		/* destination gone: drop this direction */
 		e->rd_done = 1;
 		e->buf_len = 0;
@@ -2088,7 +2101,7 @@ mux_relay_flush(struct mux_relay_ent *e)
  * master closes the control fd (session over). Mirrors the control-packet
  * handling of the POSIX SCM_RIGHTS wait-loop.
  */
-static void
+static int
 mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
     u_int *exitval, int *exitval_seen, int *rawmode)
 {
@@ -2162,8 +2175,14 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 			if (rd_idx[i] != -1 &&
 			    (pfd[rd_idx[i]].revents & (POLLIN | POLLHUP)))
 				mux_relay_fill(ent);
-			if (ent->buf_len > 0)
+			if (ent->buf_len > 0) {
+				size_t before = ent->buf_len;
 				mux_relay_flush(ent);
+				if (draining && !ent->is_input && ent->buf_len < before)
+					drain_deadline = monotime() + 5;
+			}
+			if (ent->io_failed)
+				goto incomplete;
 			/* propagate console EOF to the master by closing the pipe */
 			if (ent->is_input && ent->rd_done && ent->buf_len == 0 &&
 			    !ent->pipe_closed) {
@@ -2230,12 +2249,19 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 				    (!ent->rd_done || ent->buf_len > 0))
 					pending = 1;
 			}
-			if (!pending || monotime() >= drain_deadline)
+			if (!pending)
 				break;
+			if (monotime() >= drain_deadline)
+				goto incomplete;
 		}
 	}
 
 	sshbuf_free(m);
+	return muxclient_terminate ? -1 : 0;
+ incomplete:
+	error("Multiplexed session ended with undelivered console output");
+	sshbuf_free(m);
+	return -1;
 }
 
 #endif /* WINDOWS */
@@ -2821,7 +2847,10 @@ mux_client_request_session(int fd)
 	if (relay.active) {
 		int eseen = 0;
 
-		mux_relay_pump(fd, &relay, sid, &exitval, &eseen, &rawmode);
+		if (mux_relay_pump(fd, &relay, sid, &exitval, &eseen, &rawmode) == -1) {
+			exitval = 255;
+			eseen = 1;
+		}
 		exitval_seen = (u_int)eseen;
 		mux_relay_close_all(&relay);
 	} else
@@ -3055,10 +3084,11 @@ mux_client_request_stdio_fwd(int fd)
 		u_int exitval = 0;
 		int exitval_seen = 0, rawmode = 0;
 
-		mux_relay_pump(fd, &relay, sid, &exitval, &exitval_seen,
+		r = mux_relay_pump(fd, &relay, sid, &exitval, &exitval_seen,
 		    &rawmode);
 		mux_relay_close_all(&relay);
-		return 0;
+		sshbuf_free(m);
+		return r;
 	}
 #endif
 	sshbuf_reset(m);
@@ -3292,8 +3322,7 @@ muxclient_request(int sock)
 		mux_client_request_session(sock);
 		return -1;
 	case SSHMUX_COMMAND_STDIO_FWD:
-		mux_client_request_stdio_fwd(sock);
-		exit(0);
+		exit(mux_client_request_stdio_fwd(sock) == 0 ? 0 : 255);
 	case SSHMUX_COMMAND_STOP:
 		mux_client_request_stop_listening(sock);
 		if (options.log_level != SYSLOG_LEVEL_QUIET)

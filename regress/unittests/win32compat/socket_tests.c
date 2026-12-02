@@ -879,6 +879,99 @@ mux_identification_test(void)
 	TEST_DONE();
 }
 
+/* The unit's own handles are offered over an authenticated local test pipe. */
+static int
+mux_test_import_sync(int client, int peer, HANDLE h)
+{
+	unsigned int record[5] = { 0x77465044, GetCurrentProcessId(), 0, 0, 3 };
+	uint64_t value = (uintptr_t)h;
+
+	memcpy(&record[2], &value, sizeof(value));
+	ASSERT_INT_EQ(write(client, record, sizeof(record)), sizeof(record));
+	return mm_receive_fd(peer);
+}
+
+static void
+mux_output_tests(int client, int peer)
+{
+	HANDLE reader, writer;
+	SOCKET sock;
+	char data[16384], result[sizeof(data)];
+	DWORD n, got = 0;
+	int fd, rc;
+	ULONGLONG start;
+
+	TEST_START("socket handle in inherited stdio is rejected as a pipe");
+	sock = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+	ASSERT_INT_NE(sock, INVALID_SOCKET);
+	ASSERT_INT_EQ(GetFileType((HANDLE)sock), FILE_TYPE_PIPE);
+	ASSERT_INT_EQ(mux_test_import_sync(client, peer, (HANDLE)sock), -1);
+	ASSERT_INT_EQ(errno, ENOTSUP);
+	closesocket(sock);
+	TEST_DONE();
+
+	TEST_START("imported output acknowledges delivery and abandons a pending write");
+	ASSERT_INT_NE(CreatePipe(&reader, &writer, NULL, 4096), 0);
+	fd = mux_test_import_sync(client, peer, writer);
+	ASSERT_INT_NE(fd, -1);
+	CloseHandle(writer);
+	ASSERT_INT_EQ(fcntl(fd, F_SETFL, O_NONBLOCK), 0);
+	memset(data, 'a', sizeof(data));
+
+	ASSERT_INT_EQ(write(fd, data, sizeof(data)), -1);
+	ASSERT_INT_EQ(errno, EAGAIN);
+	start = GetTickCount64();
+	while (got < sizeof(result)) {
+		DWORD available;
+		ASSERT_INT_NE(PeekNamedPipe(reader, NULL, 0, NULL, &available, NULL), 0);
+		if (!available) {
+			ASSERT_INT_LT(GetTickCount64() - start, 5000);
+			SleepEx(5, TRUE);
+			continue;
+		}
+		ASSERT_INT_NE(ReadFile(reader, result + got,
+		    min(available, sizeof(result) - got), &n, NULL), 0);
+		ASSERT_INT_NE(n, 0);
+		got += n;
+	}
+	ASSERT_INT_EQ(memcmp(data, result, sizeof(data)), 0);
+	start = GetTickCount64();
+	do {
+		SleepEx(5, TRUE);
+		rc = write(fd, data, sizeof(data));
+	} while (rc == -1 && errno == EAGAIN && GetTickCount64() - start < 2000);
+	ASSERT_INT_EQ(rc, sizeof(data));
+	ASSERT_INT_NE(PeekNamedPipe(reader, NULL, 0, NULL, &n, NULL), 0);
+	ASSERT_INT_EQ(n, 0);
+
+	ASSERT_INT_EQ(write(fd, data, sizeof(data)), -1);
+	ASSERT_INT_EQ(errno, EAGAIN);
+	start = GetTickCount64();
+	ASSERT_INT_EQ(close(fd), 0);
+	ASSERT_INT_LT(GetTickCount64() - start, 1000);
+	CloseHandle(reader);
+	TEST_DONE();
+
+	TEST_START("failed final output is not acknowledged");
+	ASSERT_INT_NE(CreatePipe(&reader, &writer, NULL, 4096), 0);
+	fd = mux_test_import_sync(client, peer, writer);
+	ASSERT_INT_NE(fd, -1);
+	CloseHandle(writer);
+	ASSERT_INT_EQ(fcntl(fd, F_SETFL, O_NONBLOCK), 0);
+	ASSERT_INT_EQ(write(fd, data, sizeof(data)), -1);
+	ASSERT_INT_EQ(errno, EAGAIN);
+	CloseHandle(reader);
+	start = GetTickCount64();
+	do {
+		SleepEx(5, TRUE);
+		rc = write(fd, data, sizeof(data));
+	} while (rc == -1 && errno == EAGAIN && GetTickCount64() - start < 2000);
+	ASSERT_INT_EQ(rc, -1);
+	ASSERT_INT_EQ(errno, EPIPE);
+	ASSERT_INT_EQ(close(fd), 0);
+	TEST_DONE();
+}
+
 static void
 mux_pipe_tests(void)
 {
@@ -1003,6 +1096,8 @@ mux_pipe_tests(void)
 	}
 	ASSERT_INT_EQ(close(second), 0);
 	TEST_DONE();
+
+	mux_output_tests(client, peer);
 
 	TEST_START("mux descriptor transfer and forged sender rejection");
 	ASSERT_INT_EQ(w32_mux_pipe(p), 0);

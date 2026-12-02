@@ -76,7 +76,7 @@ ReadThread(_In_ LPVOID lpParameter)
 
 	debug5("TermRead thread, io:%p", pio);
 	memset(&pio->sync_read_status, 0, sizeof(pio->sync_read_status));
-	if (FILETYPE(pio) == FILE_TYPE_CHAR) {
+	if (w32_handle_is_console(WINHANDLE(pio))) {
 		if (in_raw_mode) {
 			while (nBytesReturned == 0 && !InterlockedCompareExchange(&pio->closing, 0, 0)) {
 				nBytesReturned = ReadConsoleForTermEmul(WINHANDLE(pio),
@@ -88,7 +88,6 @@ ReadThread(_In_ LPVOID lpParameter)
 				isFirstTime = false;
 
 				DWORD dwAttributes;
-				/* open(dev/null) is showing up as FILE_TYPE_CHAR but is not a valid console handle */
 				if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &dwAttributes)) {
 					dwAttributes |= (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
 					if (!SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), dwAttributes))
@@ -188,6 +187,32 @@ WriteAPCProc(_In_ ULONG_PTR dwParam)
 }
 
 
+/* Convert the complete byte span, including embedded NULs. A short or
+ * failed console write must not be acknowledged as a delivered buffer. */
+static DWORD
+write_console_utf8(HANDLE output, const char *buf, DWORD bytes)
+{
+	wchar_t *text;
+	DWORD n, off = 0, error = ERROR_SUCCESS;
+	int chars;
+
+	if (bytes == 0)
+		return ERROR_SUCCESS;
+	if ((text = malloc(bytes * sizeof(*text))) == NULL)
+		return ERROR_NOT_ENOUGH_MEMORY;
+	if ((chars = MultiByteToWideChar(CP_UTF8, 0, buf, bytes, text, bytes)) == 0)
+		error = GetLastError();
+	while (off < (DWORD)chars) {
+		if (!WriteConsoleW(output, text + off, chars - off, &n, NULL) || !n) {
+			error = ERROR_WRITE_FAULT;
+			break;
+		}
+		off += n;
+	}
+	free(text);
+	return error;
+}
+
 /* Write worker thread */
 static unsigned __stdcall
 WriteThread(_In_ LPVOID lpParameter)
@@ -195,20 +220,18 @@ WriteThread(_In_ LPVOID lpParameter)
 	struct w32_io* pio = (struct w32_io*)lpParameter;
 	debug5("WriteThread thread, io:%p", pio);
 
-	if (FILETYPE(pio) == FILE_TYPE_CHAR) {
+	if (w32_handle_is_console(WINHANDLE(pio))) {
 		pio->write_details.buf[pio->sync_write_status.to_transfer] = '\0';
 		if (0 == in_raw_mode) {
-			wchar_t* t = utf8_to_utf16(pio->write_details.buf);
-			if (t != NULL)
-			{
-				WriteConsoleW(WINHANDLE(pio), t, (DWORD)wcslen(t), 0, 0);
-				free(t);
-			}
+			pio->sync_write_status.error = write_console_utf8(WINHANDLE(pio),
+			    pio->write_details.buf, pio->sync_write_status.to_transfer);
+			if (!pio->sync_write_status.error)
+				pio->sync_write_status.transferred = pio->sync_write_status.to_transfer;
 		} else {
-			processBuffer(WINHANDLE(pio), pio->write_details.buf, pio->sync_write_status.to_transfer);
-			/* TODO - respbuf is not null in some cases, this needs to be returned back via read stream */
+			pio->sync_write_status.error = processBuffer(WINHANDLE(pio),
+			    pio->write_details.buf, pio->sync_write_status.to_transfer,
+			    &pio->sync_write_status.transferred);
 		}
-		pio->sync_write_status.transferred = pio->sync_write_status.to_transfer;
 	} else {
 		if (!WriteFile(WINHANDLE(pio), pio->write_details.buf, pio->sync_write_status.to_transfer,
 		    &(pio->sync_write_status.transferred), NULL)) {

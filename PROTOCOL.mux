@@ -327,7 +327,9 @@ keep its handles open until MUX_S_SESSION_OPENED acknowledges the transfer.
 
 Windows masters advertise "tty-relay@win32.openssh.com" in their hello with
 an empty value. Clients replace console descriptors with pipes and relay
-console I/O locally. After seeing this extension, a client may send:
+console I/O locally. A passenger waits for pending console writes before
+reporting success. A stalled final drain returns an error. After seeing
+this extension, a client may send:
 
 	uint32	MUX_C_WINSIZE (0x1000000e)
 	uint32	request id
