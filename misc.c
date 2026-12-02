@@ -2180,8 +2180,34 @@ forward_equals(const struct Forward *a, const struct Forward *b)
 		return 0;
 	if (strcmp_maybe_null(a->connect_path, b->connect_path) == 0)
 		return 0;
-	/* allocated_port and handle are not checked */
+	/* Listener identity is independent of allocation or confirmation state. */
 	return 1;
+}
+
+/* Return NULL for an unsupported mux forwarding type. */
+char *
+mux_format_forward(u_int type, const struct Forward *fwd, int gateway_ports)
+{
+	const char *listen = fwd->listen_path ? fwd->listen_path : fwd->listen_host;
+	const char *dest = fwd->connect_path ? fwd->connect_path : fwd->connect_host;
+	char *ret;
+
+	if (listen == NULL)
+		listen = type != MUX_FWD_REMOTE && gateway_ports ? "*" : "LOCALHOST";
+	switch (type) {
+	case MUX_FWD_LOCAL:
+	case MUX_FWD_REMOTE:
+		xasprintf(&ret, "%s forward %.200s:%d -> %.200s:%d",
+		    type == MUX_FWD_LOCAL ? "local" : "remote", listen, fwd->listen_port,
+		    dest == NULL ? "" : dest, fwd->connect_port);
+		break;
+	case MUX_FWD_DYNAMIC:
+		xasprintf(&ret, "dynamic forward %.200s:%d -> *", listen, fwd->listen_port);
+		break;
+	default:
+		return NULL;
+	}
+	return ret;
 }
 
 /* returns port number, FWD_PERMIT_ANY_PORT or -1 on error */

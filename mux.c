@@ -153,11 +153,6 @@ struct mux_master_state {
 #define MUX_OFFER_LEN 32
 #endif
 
-/* type codes for MUX_C_OPEN_FWD and MUX_C_CLOSE_FWD */
-#define MUX_FWD_LOCAL   1
-#define MUX_FWD_REMOTE  2
-#define MUX_FWD_DYNAMIC 3
-
 #define MUX_EXT_INFO		0x00000001
 
 /* Bitmask of supported extensions */
@@ -321,7 +316,7 @@ mux_master_process_hello(struct ssh *ssh, u_int rid,
 	}
 	debug2_f("channel %d client version %u", c->self, ver);
 
-	/* No extensions are presently defined */
+	/* Ignore unrecognised hello extensions. */
 	while (sshbuf_len(m) > 0) {
 		char *name = NULL;
 		size_t value_len = 0;
@@ -329,6 +324,7 @@ mux_master_process_hello(struct ssh *ssh, u_int rid,
 		if ((r = sshbuf_get_cstring(m, &name, NULL)) != 0 ||
 		    (r = sshbuf_get_string_direct(m, NULL, &value_len)) != 0) {
 			error_fr(r, "parse extension");
+			free(name);
 			return -1;
 		}
 		if (strcmp(name, "info") == 0) {
@@ -715,71 +711,6 @@ mux_master_process_terminate(struct ssh *ssh, u_int rid,
 	return 0;
 }
 
-static char *
-format_forward(u_int ftype, struct Forward *fwd)
-{
-	char *ret;
-
-	switch (ftype) {
-	case MUX_FWD_LOCAL:
-		xasprintf(&ret, "local forward %.200s:%d -> %.200s:%d",
-		    (fwd->listen_path != NULL) ? fwd->listen_path :
-		    (fwd->listen_host == NULL) ?
-		    (options.fwd_opts.gateway_ports ? "*" : "LOCALHOST") :
-		    fwd->listen_host, fwd->listen_port,
-		    (fwd->connect_path != NULL) ? fwd->connect_path :
-		    fwd->connect_host, fwd->connect_port);
-		break;
-	case MUX_FWD_DYNAMIC:
-		xasprintf(&ret, "dynamic forward %.200s:%d -> *",
-		    (fwd->listen_host == NULL) ?
-		    (options.fwd_opts.gateway_ports ? "*" : "LOCALHOST") :
-		    fwd->listen_host, fwd->listen_port);
-		break;
-	case MUX_FWD_REMOTE:
-		xasprintf(&ret, "remote forward %.200s:%d -> %.200s:%d",
-		    (fwd->listen_path != NULL) ? fwd->listen_path :
-		    (fwd->listen_host == NULL) ?
-		    "LOCALHOST" : fwd->listen_host,
-		    fwd->listen_port,
-		    (fwd->connect_path != NULL) ? fwd->connect_path :
-		    fwd->connect_host, fwd->connect_port);
-		break;
-	default:
-		fatal_f("unknown forward type %u", ftype);
-	}
-	return ret;
-}
-
-static int
-compare_host(const char *a, const char *b)
-{
-	if (a == NULL && b == NULL)
-		return 1;
-	if (a == NULL || b == NULL)
-		return 0;
-	return strcmp(a, b) == 0;
-}
-
-static int
-compare_forward(struct Forward *a, struct Forward *b)
-{
-	if (!compare_host(a->listen_host, b->listen_host))
-		return 0;
-	if (!compare_host(a->listen_path, b->listen_path))
-		return 0;
-	if (a->listen_port != b->listen_port)
-		return 0;
-	if (!compare_host(a->connect_host, b->connect_host))
-		return 0;
-	if (!compare_host(a->connect_path, b->connect_path))
-		return 0;
-	if (a->connect_port != b->connect_port)
-		return 0;
-
-	return 1;
-}
-
 static void
 mux_confirm_remote_forward(struct ssh *ssh, int type, uint32_t seq, void *ctxt)
 {
@@ -869,12 +800,10 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 {
 	struct Forward fwd;
 	char *fwd_desc = NULL;
-	char *listen_addr, *connect_addr;
+	char *listen_addr = NULL, *connect_addr = NULL;
 	u_int ftype;
 	u_int lport, cport;
-	int r, i, ret = 0, freefwd = 1;
-
-	memset(&fwd, 0, sizeof(fwd));
+	int r, i, freefwd = 1;
 
 	/* XXX - lport/cport check redundant */
 	if ((r = sshbuf_get_u32(m, &ftype)) != 0 ||
@@ -885,8 +814,9 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 	    (lport != (u_int)PORT_STREAMLOCAL && lport > 65535) ||
 	    (cport != (u_int)PORT_STREAMLOCAL && cport > 65535)) {
 		error_f("malformed message");
-		ret = -1;
-		goto out;
+		free(listen_addr);
+		free(connect_addr);
+		return -1;
 	}
 	if (*listen_addr == '\0') {
 		free(listen_addr);
@@ -909,19 +839,15 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 	else
 		fwd.connect_host = connect_addr;
 
-	debug2_f("channel %d: request %s", c->self,
-	    (fwd_desc = format_forward(ftype, &fwd)));
-
-	if (ftype != MUX_FWD_LOCAL && ftype != MUX_FWD_REMOTE &&
-	    ftype != MUX_FWD_DYNAMIC) {
+	if ((fwd_desc = mux_format_forward(ftype, &fwd,
+	    options.fwd_opts.gateway_ports)) == NULL) {
 		logit_f("invalid forwarding type %u", ftype);
  invalid:
-		free(listen_addr);
-		free(connect_addr);
 		reply_error(reply, MUX_S_FAILURE, rid,
 		    "Invalid forwarding request");
-		return 0;
+		goto out;
 	}
+	debug2_f("channel %d: request %s", c->self, fwd_desc);
 	if (ftype == MUX_FWD_DYNAMIC && fwd.listen_path) {
 		logit_f("streamlocal and dynamic forwards "
 		    "are mutually exclusive");
@@ -950,7 +876,7 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 	case MUX_FWD_LOCAL:
 	case MUX_FWD_DYNAMIC:
 		for (i = 0; i < options.num_local_forwards; i++) {
-			if (compare_forward(&fwd,
+			if (forward_equals(&fwd,
 			    options.local_forwards + i)) {
  exists:
 				debug2_f("found existing forwarding");
@@ -961,7 +887,7 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 		break;
 	case MUX_FWD_REMOTE:
 		for (i = 0; i < options.num_remote_forwards; i++) {
-			if (!compare_forward(&fwd, options.remote_forwards + i))
+			if (!forward_equals(&fwd, options.remote_forwards + i))
 				continue;
 			if (options.remote_forwards[i].awaiting_reply) {
 				reply_error(reply, MUX_S_FAILURE, rid,
@@ -1033,7 +959,7 @@ mux_master_process_open_fwd(struct ssh *ssh, u_int rid,
 		free(fwd.connect_host);
 		free(fwd.connect_path);
 	}
-	return ret;
+	return 0;
 }
 
 static int
@@ -1083,8 +1009,12 @@ mux_master_process_close_fwd(struct ssh *ssh, u_int rid,
 	else
 		fwd.connect_host = connect_addr;
 
-	debug2_f("channel %d: request cancel %s", c->self,
-	    (fwd_desc = format_forward(ftype, &fwd)));
+	if ((fwd_desc = mux_format_forward(ftype, &fwd,
+	    options.fwd_opts.gateway_ports)) == NULL) {
+		reply_error(reply, MUX_S_FAILURE, rid, "Invalid forwarding request");
+		goto out;
+	}
+	debug2_f("channel %d: request cancel %s", c->self, fwd_desc);
 
 	/* make sure this has been requested */
 	found_fwd = NULL;
@@ -1092,7 +1022,7 @@ mux_master_process_close_fwd(struct ssh *ssh, u_int rid,
 	case MUX_FWD_LOCAL:
 	case MUX_FWD_DYNAMIC:
 		for (i = 0; i < options.num_local_forwards; i++) {
-			if (compare_forward(&fwd,
+			if (forward_equals(&fwd,
 			    options.local_forwards + i)) {
 				found_fwd = options.local_forwards + i;
 				break;
@@ -1101,7 +1031,7 @@ mux_master_process_close_fwd(struct ssh *ssh, u_int rid,
 		break;
 	case MUX_FWD_REMOTE:
 		for (i = 0; i < options.num_remote_forwards; i++) {
-			if (compare_forward(&fwd,
+			if (forward_equals(&fwd,
 			    options.remote_forwards + i)) {
 				found_fwd = options.remote_forwards + i;
 				break;
@@ -2315,13 +2245,14 @@ mux_client_hello_exchange(int fd, int timeout_ms)
 		goto out;
 	}
 	debug2_f("master version %u", ver);
-	/* No extensions are presently defined */
+	/* Ignore unrecognised hello extensions. */
 	while (sshbuf_len(m) > 0) {
 		char *name = NULL;
 
 		if ((r = sshbuf_get_cstring(m, &name, NULL)) != 0 ||
 		    (r = sshbuf_skip_string(m)) != 0) { /* value */
 			error_fr(r, "parse extension");
+			free(name);
 			goto out;
 		}
 #ifdef WINDOWS
@@ -2537,9 +2468,11 @@ mux_client_forward(int fd, int cancel_flag, u_int ftype, struct Forward *fwd)
 	char *e, *fwd_desc;
 	const char *lhost, *chost;
 	u_int type, rid;
-	int r;
+	int r, ret = 0;
 
-	fwd_desc = format_forward(ftype, fwd);
+	if ((fwd_desc = mux_format_forward(ftype, fwd,
+	    options.fwd_opts.gateway_ports)) == NULL)
+		fatal_f("unknown forwarding type %u", ftype);
 	debug("Requesting %s %s",
 	    cancel_flag ? "cancellation of" : "forwarding of", fwd_desc);
 	free(fwd_desc);
@@ -2608,22 +2541,23 @@ mux_client_forward(int fd, int cancel_flag, u_int ftype, struct Forward *fwd)
 	case MUX_S_PERMISSION_DENIED:
 		if ((r = sshbuf_get_cstring(m, &e, NULL)) != 0)
 			fatal_fr(r, "parse error message");
-		sshbuf_free(m);
 		error("Master refused forwarding request: %s", e);
-		return -1;
+		free(e);
+		ret = -1;
+		break;
 	case MUX_S_FAILURE:
 		if ((r = sshbuf_get_cstring(m, &e, NULL)) != 0)
 			fatal_fr(r, "parse error message");
-		sshbuf_free(m);
 		error_f("forwarding request failed: %s", e);
-		return -1;
+		free(e);
+		ret = -1;
+		break;
 	default:
 		fatal_f("unexpected response from master 0x%08x", type);
 	}
-	sshbuf_free(m);
-
 	muxclient_request_id++;
-	return 0;
+	sshbuf_free(m);
+	return ret;
 }
 
 static int
@@ -2810,12 +2744,14 @@ mux_client_request_session(int fd)
 		if ((r = sshbuf_get_cstring(m, &e, NULL)) != 0)
 			fatal_fr(r, "parse error message");
 		error("Master refused session request: %s", e);
+		free(e);
 		sshbuf_free(m);
 		goto fail;
 	case MUX_S_FAILURE:
 		if ((r = sshbuf_get_cstring(m, &e, NULL)) != 0)
 			fatal_fr(r, "parse error message");
 		error_f("session request failed: %s", e);
+		free(e);
 		sshbuf_free(m);
 		goto fail;
 	default:
@@ -2963,10 +2899,8 @@ mux_client_proxy(int fd)
 	sshbuf_reset(m);
 
 	/* Read their reply */
-	if (mux_client_read_packet(fd, m) != 0) {
-		sshbuf_free(m);
-		return 0;
-	}
+	if (mux_client_read_packet(fd, m) != 0)
+		fatal_f("master closed during proxy request");
 	if ((r = sshbuf_get_u32(m, &type)) != 0 ||
 	    (r = sshbuf_get_u32(m, &rid)) != 0)
 		fatal_fr(r, "parse");
@@ -3333,8 +3267,9 @@ muxclient_request(int sock)
 		exit(0);
 	case SSHMUX_COMMAND_OPEN:
 		if (mux_client_forwards(sock, 0) != 0) {
+			if (options.exit_on_forward_failure)
+				fatal_f("master forward request failed");
 			error_f("master forward request failed");
-			return -1;
 		}
 #ifdef WINDOWS
 		if (options.session_type == SESSION_TYPE_NONE) {
@@ -3350,8 +3285,9 @@ muxclient_request(int sock)
 			exit(0);
 		}
 #endif
-		mux_client_request_session(sock);
-		return -1;
+		/* The master may already have started the command when its reply
+		 * is lost. Do not replay it on a new SSH connection. */
+		exit(mux_client_request_session(sock) == 0 ? 0 : 255);
 	case SSHMUX_COMMAND_STDIO_FWD:
 		exit(mux_client_request_stdio_fwd(sock) == 0 ? 0 : 255);
 	case SSHMUX_COMMAND_STOP:

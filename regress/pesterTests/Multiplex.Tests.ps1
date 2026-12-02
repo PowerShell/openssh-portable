@@ -465,6 +465,23 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             }
         }
 
+        It "$tC.$tI - a refused forward honors ExitOnForwardFailure on the original master" -skip:$skip {
+            try {
+                Start-MuxMaster -MasterLog $logFile | Should Be $true
+                $opts = @('-v', '-S', $controlPath, '-L', "127.0.0.1:${port}:127.0.0.1:$port",
+                    '-o', 'ProxyCommand=cmd /c exit 1')
+                foreach ($policy in 'no','yes') {
+                    ssh @opts -o "ExitOnForwardFailure=$policy" test_target exit 42 2>$stderrFile
+                    if ($policy -eq 'no') {
+                        $LASTEXITCODE | Should Be 42
+                        Assert-MuxSession $stderrFile
+                    } else { $LASTEXITCODE | Should Be 255 }
+                    $stderrFile | Should Contain 'master forward request failed'
+                    $stderrFile | Should Not Contain 'Executing proxy command'
+                }
+            } finally { Stop-MuxMaster }
+        }
+
         It "$tC.$tI - retrying a refused remote forward uses the new destination" -skip:$skip {
             $busy = $null
             $probe = $null

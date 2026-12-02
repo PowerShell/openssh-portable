@@ -41,6 +41,11 @@ struct Forward {
 };
 
 int forward_equals(const struct Forward *, const struct Forward *);
+/* Type codes for MUX_C_OPEN_FWD and MUX_C_CLOSE_FWD. */
+#define MUX_FWD_LOCAL   1
+#define MUX_FWD_REMOTE  2
+#define MUX_FWD_DYNAMIC 3
+char *mux_format_forward(u_int, const struct Forward *, int);
 int permitopen_port(const char *p);
 
 int daemonized(void);
