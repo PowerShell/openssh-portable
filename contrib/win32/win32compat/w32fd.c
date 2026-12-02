@@ -1674,7 +1674,7 @@ w32_mux_recv_fd(int sock, int control)
 	struct w32_fdpass_msg msg;
 	HANDLE src_proc = NULL, dup = NULL;
 	DWORD filetype;
-	int fd = -1, type;
+	int fd = -1;
 
 	CHECK_FD(sock);
 
@@ -1717,23 +1717,14 @@ w32_mux_recv_fd(int sock, int control)
 		return -1;
 	}
 
-	/*
-	 * sender's fd classification decides sync vs async io; inherited stdio
-	 * handles (console, redirected pipes/files) are typically opened
-	 * non-overlapped, so default to synchronous io unless the sender was
-	 * using async io on its end.
-	 */
-	type = (msg.type == NONSOCK_FD) ? NONSOCK_FD : NONSOCK_SYNC_FD;
-	if (filetype == FILE_TYPE_CHAR)
-		type = NONSOCK_SYNC_FD;
-
-	if ((fd = w32_allocate_fd_for_handle(dup, type)) == -1) {
+	/* Preserve the sender's I/O mode, including for non-console devices. */
+	if ((fd = w32_allocate_fd_for_handle(dup, msg.type)) == -1) {
 		CloseHandle(dup);
 		return -1;
 	}
 	fd_table.w32_ios[fd]->mux_pipe_stdio = filetype == FILE_TYPE_PIPE;
 	debug3("fdpass - received handle:%p from pid:%d as fd:%d type:%d",
-	    dup, msg.pid, fd, type);
+	    dup, msg.pid, fd, msg.type);
 	return fd;
 }
 

@@ -316,7 +316,7 @@ syncio_close(struct w32_io* pio)
 	}
 
 	/* TODO - fix this, closing Console handles is interfering with TTY/PTY rendering */
-	if (FILETYPE(pio) != FILE_TYPE_CHAR)
+	if (!w32_handle_is_console(WINHANDLE(pio)))
 		CloseHandle(WINHANDLE(pio));
 	if (pio->read_details.buf)
 		free(pio->read_details.buf);

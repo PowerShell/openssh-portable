@@ -208,13 +208,32 @@ void file_simple_fileio()
 		ASSERT_INT_EQ(retValue, 0);
 	}
 	
+	TEST_DONE();
+
+	TEST_START("service stdio on the null device");
 	{
-		// test null device 
+		struct timeval timeout = { 2, 0 };
+		fd_set readable;
+		int copy;
+
+		/* Service startup fills missing standard fds with this handle.
+		 * Duplicates must accept writes and return EOF on reads. */
 		FILE *fp = fopen("/dev/null", "r");
 		ASSERT_PTR_NE(fp, NULL);
-
-		f = open("/dev/null", O_RDONLY);
+		ASSERT_INT_EQ(fclose(fp), 0);
+		f = open("/dev/null", O_RDWR);
 		ASSERT_INT_NE(f, -1);
+		copy = dup(f);
+		ASSERT_INT_NE(copy, -1);
+		ASSERT_INT_EQ(close(f), 0);
+		ASSERT_INT_EQ(write(copy, "log", 3), 3);
+		ASSERT_INT_EQ(read(copy, small_read_buf, sizeof(small_read_buf)), 0);
+		ASSERT_INT_EQ(fcntl(copy, F_SETFL, O_NONBLOCK), 0);
+		FD_ZERO(&readable);
+		FD_SET(copy, &readable);
+		ASSERT_INT_EQ(select(copy + 1, &readable, NULL, NULL, &timeout), 1);
+		ASSERT_INT_EQ(read(copy, small_read_buf, sizeof(small_read_buf)), 0);
+		ASSERT_INT_EQ(close(copy), 0);
 	}
 
 	TEST_DONE();

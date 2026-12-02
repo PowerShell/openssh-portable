@@ -965,6 +965,14 @@ fileio_ReadFileEx(struct w32_io* pio, unsigned int bytes_requested)
 	return 0;
 }
 
+/* The native handle mode controls file/device I/O, including NUL. Only
+ * actual console handles require the terminal worker regardless of mode. */
+static BOOL
+fileio_uses_sync_io(struct w32_io *pio)
+{
+	return pio->type == NONSOCK_SYNC_FD || w32_handle_is_console(pio->handle);
+}
+
 /* read() implementation */
 int
 fileio_read(struct w32_io* pio, void *dst, size_t max_bytes)
@@ -989,7 +997,7 @@ fileio_read(struct w32_io* pio, void *dst, size_t max_bytes)
 	}
 
 	if (fileio_is_io_available(pio, TRUE) == FALSE) {
-		if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR) {
+		if (fileio_uses_sync_io(pio)) {
 			if (-1 == syncio_initiate_read(pio))
 				return -1;
 		} else {
@@ -1001,9 +1009,8 @@ fileio_read(struct w32_io* pio, void *dst, size_t max_bytes)
 					errno = 0;
 					return 0;
 				}
-				/* on W2012, ReadFileEx on file throws a synchronous EOF error*/
-				else if ((FILETYPE(pio) == FILE_TYPE_DISK)
-					&& (errno == ERROR_HANDLE_EOF)) {
+				/* NUL and some disk files report EOF at submission. */
+				else if (errno == ERROR_HANDLE_EOF) {
 					debug3("read - no more data, io:%p", pio);
 					errno = 0;
 					return 0;
@@ -1157,7 +1164,7 @@ fileio_write(struct w32_io* pio, const void *buf, size_t max_bytes)
 		return -1;
 	}
 
-	if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR) {
+	if (fileio_uses_sync_io(pio)) {
 		if (syncio_initiate_write(pio, bytes_copied) == 0) {
 			pio->write_details.pending = TRUE;
 			pio->write_details.remaining = bytes_copied;
@@ -1452,7 +1459,7 @@ fileio_on_select(struct w32_io* pio, BOOL rd)
 
 	if (!pio->read_details.pending && !fileio_is_io_available(pio, rd))
 		/* initiate read, record any error so read() will pick up */
-		if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR) {
+		if (fileio_uses_sync_io(pio)) {
 			if (syncio_initiate_read(pio) != 0) {
 				pio->read_details.error = errno;
 				errno = 0;
@@ -1501,7 +1508,7 @@ fileio_close(struct w32_io* pio)
 		return 0;
 	}
 
-	if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR)
+	if (fileio_uses_sync_io(pio))
 		return syncio_close(pio);
 
 	/* handle can be null on AF_UNIX sockets that are not yet connected */
