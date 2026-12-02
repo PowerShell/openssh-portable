@@ -2119,6 +2119,7 @@ static void
 controlpersist_ready(struct ssh *ssh)
 {
 	muxserver_listen(ssh);
+	w32_finish_proxy_stderr(0);
 	if (stdfd_devnull(1, 1, 1) == -1)
 		fatal_f("stdfd_devnull failed");
 	w32_detach_console();

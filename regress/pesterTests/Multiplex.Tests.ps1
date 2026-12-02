@@ -454,6 +454,12 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             }
         }
 
+        It "$tC.$tI - proxy diagnostics reach the passenger on startup failure" -skip:$skip {
+            ssh -F NUL -S $controlPath -oControlMaster=auto -oControlPersist=30 -oBatchMode=yes -oConnectTimeout=3 -o "ProxyCommand=cmd.exe /d /c echo mux-proxy-diagnostic 1>&2" 127.0.0.1 2>$stderrFile
+            $LASTEXITCODE | Should Be 255
+            $stderrFile | Should Contain "^mux-proxy-diagnostic"
+        }
+
         It "$tC.$tI - a supplied stdio transport stays in the foreground client" -skip:$skip {
             $empty = Join-Path $testDir "empty-transport"
             [System.IO.File]::WriteAllBytes($empty, [byte[]]@())
@@ -503,7 +509,7 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
         It "$tC.$tI - persistent proxy releases captured stderr at passenger exit" -skip:$skip {
             $si = New-Object System.Diagnostics.ProcessStartInfo
             $si.FileName = $sshExe
-            $si.Arguments = '-oControlMaster=auto -oControlPersist=30 -S "{0}" -o "ProxyCommand=ssh -S none -W [%h]:%p test_target" test_target echo proxy-ok' -f $controlPath
+            $si.Arguments = '-oControlMaster=auto -oControlPersist=30 -S "{0}" -o "ProxyCommand=cmd.exe /d /c echo mux-proxy-starting 1>&2 & ssh -S none -W [%h]:%p test_target" test_target echo proxy-ok' -f $controlPath
             $si.UseShellExecute = $false
             $si.CreateNoWindow = $true
             $si.RedirectStandardError = $true
@@ -516,6 +522,7 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
                 $stdout.Wait(3000) | Should Be $true
                 $stdout.Result.Trim() | Should Be "proxy-ok"
                 $stderr.Wait(3000) | Should Be $true
+                $stderr.Result | Should Match "mux-proxy-starting"
                 ssh -S $controlPath -O check test_target 2>$null
                 $LASTEXITCODE | Should Be 0
             } finally {

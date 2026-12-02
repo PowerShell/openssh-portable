@@ -268,8 +268,8 @@ ssh_proxy_connect(struct ssh *ssh, const char *host, const char *host_arg,
 
 		int errfd = -1;
 		if (options.control_persist && options.control_path != NULL &&
-		    (errfd = open(_PATH_DEVNULL, O_WRONLY)) == -1)
-			fatal_f("open null device: %s", strerror(errno));
+		    (errfd = w32_start_proxy_stderr()) == -1)
+			fatal_f("cannot relay proxy stderr");
 		if (posix_spawn_file_actions_init(&actions) != 0 ||
 			posix_spawn_file_actions_adddup2(&actions, pin[0], STDIN_FILENO) != 0 ||
 			posix_spawn_file_actions_adddup2(&actions, pout[1], STDOUT_FILENO) != 0 ||
@@ -353,6 +353,9 @@ ssh_kill_proxy_command(void)
 	 */
 	if (proxy_command_pid > 1)
 		kill(proxy_command_pid, SIGHUP);
+#ifdef WINDOWS
+	w32_finish_proxy_stderr(1);
+#endif
 }
 
 #ifdef HAVE_IFADDRS_H

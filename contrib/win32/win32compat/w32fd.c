@@ -541,7 +541,7 @@ w32_socketpair(int domain, int type, int protocol, int sv[2])
 	if (p1 == -1)
 		return -1;
 
-	if (-1 == fileio_pipe(pio, 1, FALSE))
+	if (-1 == fileio_pipe(pio, 1, PIPE_ORDINARY))
 		return -1;
 
 	pio[0]->type = NONSOCK_FD;
@@ -558,7 +558,7 @@ w32_socketpair(int domain, int type, int protocol, int sv[2])
 
 
 static int
-make_pipe(int *pfds, BOOL private_pair)
+make_pipe(int *pfds, enum w32_pipe_kind kind)
 {
 	int read_index, write_index;
 	struct w32_io* pio[2];
@@ -575,12 +575,12 @@ make_pipe(int *pfds, BOOL private_pair)
 	if (write_index == -1)
 		return -1;
 
-	if (-1 == fileio_pipe(pio, 0, private_pair))
+	if (-1 == fileio_pipe(pio, 0, kind))
 		return -1;
 
 	pio[0]->type = NONSOCK_FD;
-	pio[1]->type = NONSOCK_FD;
-	if (private_pair)
+	pio[1]->type = kind == PIPE_PROXY_STDERR ? NONSOCK_SYNC_FD : NONSOCK_FD;
+	if (kind != PIPE_ORDINARY)
 		pio[0]->fd_flags = pio[1]->fd_flags = FD_CLOEXEC;
 	fd_table_set(pio[0], read_index);
 	fd_table_set(pio[1], write_index);
@@ -595,13 +595,13 @@ make_pipe(int *pfds, BOOL private_pair)
 int
 w32_pipe(int *pfds)
 {
-	return make_pipe(pfds, FALSE);
+	return make_pipe(pfds, PIPE_ORDINARY);
 }
 
 int
 w32_mux_pipe(int *pfds)
 {
-	return make_pipe(pfds, TRUE);
+	return make_pipe(pfds, PIPE_MUX_RELAY);
 }
 
 int
@@ -1154,6 +1154,112 @@ w32_allocate_fd_for_handle(HANDLE h, int type)
 	pio->handle = h;
 	fd_table_set(pio, min_index);
 	return min_index;
+}
+
+/* A persistent proxy can outlive the first passenger. Give it its own
+ * stderr pipe: forward diagnostics during startup, then drain to EOF
+ * without keeping the passenger's redirected stderr alive. */
+static HANDLE proxy_stderr_worker, proxy_stderr_stop, proxy_stderr_detached;
+static HANDLE proxy_stderr_target, proxy_read_event;
+
+static DWORD WINAPI
+relay_proxy_stderr(void *arg)
+{
+	HANDLE input = arg, target = proxy_stderr_target;
+	HANDLE waits[] = { proxy_read_event, proxy_stderr_stop };
+	OVERLAPPED ov = { 0 };
+	DWORD len, off, n, remaining = MAXDWORD;
+	char buf[4096];
+
+	ov.hEvent = waits[0];
+	for (;;) {
+		/* Drain bytes produced before readiness, then discard subsequent
+		 * output so a long-lived proxy can continue writing. */
+		if (target && remaining == MAXDWORD &&
+		    WaitForSingleObject(waits[1], 0) == WAIT_OBJECT_0 &&
+		    !PeekNamedPipe(input, NULL, 0, NULL, &remaining, NULL))
+			break;
+		if (target && remaining == 0) {
+			target = NULL;
+			SetEvent(proxy_stderr_detached);
+		}
+		ResetEvent(ov.hEvent);
+		if (!ReadFile(input, buf, target ? min(sizeof(buf), remaining) :
+		    sizeof(buf), &len, &ov)) {
+			if (GetLastError() != ERROR_IO_PENDING)
+				break;
+			if (target && remaining == MAXDWORD &&
+			    WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+				CancelIoEx(input, &ov);
+			if (!GetOverlappedResult(input, &ov, &len, TRUE)) {
+				if (GetLastError() == ERROR_OPERATION_ABORTED)
+					continue;
+				break;
+			}
+		}
+		if (!len)
+			break;
+		for (off = 0; target && off < len; off += n) {
+			if (!WriteFile(target, buf + off, len - off, &n, NULL) || !n)
+				break;
+		}
+		if (target && remaining != MAXDWORD)
+			remaining -= len;
+	}
+	CloseHandle(input);
+	CloseHandle(ov.hEvent);
+	return 0;
+}
+
+int
+w32_start_proxy_stderr(void)
+{
+	HANDLE input = NULL;
+	int p[2];
+
+	if (make_pipe(p, PIPE_PROXY_STDERR) == -1)
+		return -1;
+	/* The worker owns the overlapped read handle. The proxy receives an
+	 * ordinary synchronous stderr. Neither needs the startup target later. */
+	proxy_stderr_target = w32_fd_to_handle(STDERR_FILENO);
+	if (!proxy_stderr_target ||
+	    !DuplicateHandle(GetCurrentProcess(), w32_fd_to_handle(p[0]),
+	    GetCurrentProcess(), &input, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+	    !(proxy_read_event = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(proxy_stderr_stop = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(proxy_stderr_detached = CreateEventW(NULL, TRUE, FALSE, NULL)) ||
+	    !(proxy_stderr_worker = CreateThread(NULL, 0, relay_proxy_stderr,
+	    input, 0, NULL))) {
+		if (input) CloseHandle(input);
+		if (proxy_read_event) CloseHandle(proxy_read_event);
+		if (proxy_stderr_stop) CloseHandle(proxy_stderr_stop);
+		if (proxy_stderr_detached) CloseHandle(proxy_stderr_detached);
+		w32_close(p[0]);
+		w32_close(p[1]);
+		return -1;
+	}
+	w32_close(p[0]);
+	return p[1];
+}
+
+void
+w32_finish_proxy_stderr(int startup_failed)
+{
+	HANDLE events[] = { proxy_stderr_worker, proxy_stderr_detached };
+
+	if (!proxy_stderr_worker)
+		return;
+	if (startup_failed)
+		WaitForSingleObject(proxy_stderr_worker, 1000);
+	SetEvent(proxy_stderr_stop);
+	/* The stop event wakes the read. Interrupt a blocked diagnostic write
+	 * if the passenger has stopped consuming its original stderr. */
+	while (WaitForMultipleObjects(2, events, FALSE, 200) == WAIT_TIMEOUT)
+		CancelSynchronousIo(proxy_stderr_worker);
+	CloseHandle(proxy_stderr_stop);
+	CloseHandle(proxy_stderr_detached);
+	CloseHandle(proxy_stderr_worker);
+	proxy_stderr_worker = NULL;
 }
 
 /*

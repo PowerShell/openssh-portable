@@ -552,7 +552,7 @@ static int pipe_counter = 0;
  * to it. These handles are associated with read end and write end of the pipe
  */
 int
-fileio_pipe(struct w32_io* pio[2], int duplex, BOOL private_pair)
+fileio_pipe(struct w32_io* pio[2], int duplex, enum w32_pipe_kind kind)
 {
 	HANDLE read_handle = INVALID_HANDLE_VALUE, write_handle = INVALID_HANDLE_VALUE;
 	struct w32_io *pio_read = NULL, *pio_write = NULL;
@@ -560,7 +560,9 @@ fileio_pipe(struct w32_io* pio[2], int duplex, BOOL private_pair)
 	SECURITY_ATTRIBUTES sec_attributes;
 	PSECURITY_DESCRIPTOR sd = NULL;
 	DWORD nonce[4], peer;
-	DWORD flags = FILE_FLAG_OVERLAPPED, mode = PIPE_TYPE_BYTE | PIPE_WAIT;
+	BOOL private_pair = kind != PIPE_ORDINARY;
+	DWORD flags = kind == PIPE_PROXY_STDERR ? 0 : FILE_FLAG_OVERLAPPED;
+	DWORD mode = PIPE_TYPE_BYTE | PIPE_WAIT;
 
 	if (pio == NULL) {
 		errno = EINVAL;
