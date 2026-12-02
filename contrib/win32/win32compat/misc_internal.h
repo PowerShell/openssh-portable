@@ -75,6 +75,7 @@ int file_in_chroot_jail_helper(wchar_t*);
 PSID lookup_sid(const wchar_t* name_utf16, PSID psid, DWORD * psid_len);
 PSID get_sid(const char*);
 BOOL w32_handle_is_console(HANDLE);
+extern HANDLE w32_stdio_mutex;
 BOOL w32_mux_user_access(HANDLE, PSID);
 BOOL w32_mux_token_matches(HANDLE, HANDLE);
 int w32_mux_authenticate(int fd, intptr_t expected_process);

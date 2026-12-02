@@ -1870,6 +1870,8 @@ mux_client_read_packet(int fd, struct sshbuf *m)
  * the master, and instead of relaying SIGWINCH with kill() (which on
  * Windows would terminate the master process).
  *
+ * Overlapped disk stdio also stays in the passenger, which owns its file
+ * position. DuplicateHandle alone cannot convey a userspace I/O offset.
  * See PROTOCOL.mux for extension negotiation and the window-size message.
  */
 
@@ -1879,10 +1881,10 @@ int w32_get_console_winsize(struct winsize *);
 int w32_close_mux_pipe(int, int);
 
 struct mux_relay_ent {
-	int is_console;		/* this std fd was a console -> relayed */
+	int relayed;		/* passenger owns I/O for this std fd */
 	int is_input;		/* 1 = console->master (stdin); 0 = ->console */
-	int console_fd;		/* the real console std fd (0/1/2), not owned */
-	int console_flags;	/* saved F_GETFL, restored on every return path */
+	int stdio_fd;		/* the original std fd (0/1/2), not owned */
+	int stdio_flags;	/* saved F_GETFL, restored on every return path */
 	int local_pipe;		/* our end of the substitute pipe (owned) */
 	int passed;		/* pipe end handed to the master (-1 if none) */
 	int io_failed;		/* output could not be delivered */
@@ -1893,13 +1895,13 @@ struct mux_relay_ent {
 };
 
 struct mux_relay {
-	int active;		/* at least one console fd is being relayed */
+	int active;		/* at least one stdio fd is being relayed */
 	struct mux_relay_ent ent[3];	/* indexed by std fd (0,1,2) */
 	int nent;
 };
 
-#define MUX_RELAY_RD(e) ((e)->is_input ? (e)->console_fd : (e)->local_pipe)
-#define MUX_RELAY_WR(e) ((e)->is_input ? (e)->local_pipe : (e)->console_fd)
+#define MUX_RELAY_RD(e) ((e)->is_input ? (e)->stdio_fd : (e)->local_pipe)
+#define MUX_RELAY_WR(e) ((e)->is_input ? (e)->local_pipe : (e)->stdio_fd)
 
 static void mux_relay_close_all(struct mux_relay *r);
 
@@ -1947,12 +1949,8 @@ mux_client_send_winsize(int fd)
 }
 
 /*
- * Prepare the relay for a passenger session with nfds std fds (3 for a
- * normal session, 2 for stdio forwarding). For each fd that is a console,
- * a pipe is created and its master-facing end is recorded in passed_fd[i]
- * so the caller sends that instead of the real fd. Returns 0 on success
- * (relay may be inactive if no fd was a console), -1 on error with all
- * pipes closed and original console flags restored, allowing fallback.
+ * Substitute a pipe for each console or overlapped disk descriptor.
+ * On error, close the pipes and restore the passenger's original flags.
  */
 static int
 mux_relay_prepare(struct mux_relay *r, int nfds, int passed_fd[3])
@@ -1966,13 +1964,11 @@ mux_relay_prepare(struct mux_relay *r, int nfds, int passed_fd[3])
 		passed_fd[i] = i;	/* default: pass the real fd */
 	}
 
-	if (!muxclient_tty_relay)
-		return 0;
-
 	for (i = 0; i < nfds; i++) {
 		struct mux_relay_ent *e = &r->ent[i];
 
-		if (!w32_mux_is_console(i))
+		if (!w32_mux_needs_relay(i) ||
+		    (!muxclient_tty_relay && w32_mux_is_console(i)))
 			continue;
 		if ((flags = fcntl(i, F_GETFL, 0)) == -1) {
 			mux_relay_close_all(r);
@@ -1983,9 +1979,9 @@ mux_relay_prepare(struct mux_relay *r, int nfds, int passed_fd[3])
 			mux_relay_close_all(r);
 			return -1;
 		}
-		e->is_console = 1;
-		e->console_fd = i;
-		e->console_flags = flags;
+		e->relayed = 1;
+		e->stdio_fd = i;
+		e->stdio_flags = flags;
 		if (i == STDIN_FILENO) {
 			/* console -> master: master reads the pipe read end */
 			e->is_input = 1;
@@ -2000,7 +1996,7 @@ mux_relay_prepare(struct mux_relay *r, int nfds, int passed_fd[3])
 		passed_fd[i] = e->passed;
 		r->active = 1;
 		if (fcntl(e->local_pipe, F_SETFL, O_NONBLOCK) == -1 ||
-		    fcntl(e->console_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+		    fcntl(e->stdio_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
 			mux_relay_close_all(r);
 			return -1;
 		}
@@ -2015,7 +2011,7 @@ mux_relay_close_passed(struct mux_relay *r)
 	int i;
 
 	for (i = 0; i < r->nent; i++) {
-		if (r->ent[i].is_console && r->ent[i].passed != -1) {
+		if (r->ent[i].relayed && r->ent[i].passed != -1) {
 			close(r->ent[i].passed);
 			r->ent[i].passed = -1;
 		}
@@ -2030,7 +2026,7 @@ mux_relay_close_all(struct mux_relay *r)
 
 	for (i = 0; i < r->nent; i++) {
 		struct mux_relay_ent *e = &r->ent[i];
-		if (!e->is_console)
+		if (!e->relayed)
 			continue;
 		if (e->passed != -1) {
 			close(e->passed);
@@ -2041,8 +2037,8 @@ mux_relay_close_all(struct mux_relay *r)
 				error_f("close relay pipe: %s", strerror(errno));
 			e->pipe_closed = 1;
 		}
-		if (fcntl(e->console_fd, F_SETFL, e->console_flags) == -1)
-			error_f("restore console flags: %s", strerror(errno));
+		if (fcntl(e->stdio_fd, F_SETFL, e->stdio_flags) == -1)
+			error_f("restore stdio flags: %s", strerror(errno));
 	}
 	memset(r, 0, sizeof(*r));
 }
@@ -2075,7 +2071,7 @@ mux_relay_flush(struct mux_relay_ent *e)
 
 	while (e->buf_len > 0) {
 		n = e->is_input ? write(e->local_pipe, e->buf, e->buf_len) :
-		    w32_mux_write(e->console_fd, e->buf, e->buf_len);
+		    w32_mux_write(e->stdio_fd, e->buf, e->buf_len);
 		if (n > 0) {
 			memmove(e->buf, e->buf + n, e->buf_len - n);
 			e->buf_len -= n;
@@ -2140,7 +2136,7 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 			struct mux_relay_ent *ent = &r->ent[i];
 
 			rd_idx[i] = wr_idx[i] = -1;
-			if (!ent->is_console)
+			if (!ent->relayed)
 				continue;
 			/* in the drain phase stop reading local console input */
 			if (!(draining && ent->is_input) && !ent->rd_done &&
@@ -2166,7 +2162,7 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 		for (i = 0; i < r->nent; i++) {
 			struct mux_relay_ent *ent = &r->ent[i];
 
-			if (!ent->is_console)
+			if (!ent->relayed)
 				continue;
 			if (rd_idx[i] != -1 &&
 			    (pfd[rd_idx[i]].revents & (POLLIN | POLLHUP)))
@@ -2241,13 +2237,13 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 			for (i = STDOUT_FILENO;
 			    i <= STDERR_FILENO && i < r->nent; i++) {
 				struct mux_relay_ent *ent = &r->ent[i];
-				if (ent->is_console &&
+				if (ent->relayed &&
 				    (!ent->rd_done || ent->buf_len > 0))
 					pending = 1;
 			}
 			if (!pending) {
 				for (i = STDOUT_FILENO; i < r->nent; i++) {
-					if (r->ent[i].is_console &&
+					if (r->ent[i].relayed &&
 					    w32_mux_flush_console(i) == -1)
 						goto incomplete;
 				}
@@ -2261,7 +2257,7 @@ mux_relay_pump(int fd, struct mux_relay *r, u_int sid,
 	sshbuf_free(m);
 	return muxclient_terminate ? -1 : 0;
  incomplete:
-	error("Multiplexed session ended with undelivered console output");
+	error("Multiplexed session ended with undelivered output");
 	sshbuf_free(m);
 	return -1;
 }

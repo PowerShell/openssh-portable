@@ -96,6 +96,7 @@ struct w32_io {
 	HANDLE mux_peer;		/* pinned until this endpoint closes */
 	DWORD mux_timeout_ms;		/* nonzero only for mux endpoints */
 	BOOL mux_pipe_stdio;		/* pipe imported for a passenger */
+	BOOL stdio_disk;		/* overlapped redirected file with a shared cursor */
 	size_t mux_write_unreported;	/* bytes queued by w32_mux_write */
 	struct w32_io *next_abandoned;	/* main-thread cancellation list */
 	LONG closing;			/* synchronous reader cancellation */

@@ -22,8 +22,10 @@
 /*network i/o*/
 int w32_mux_pipe(int *);
 int w32_start_proxy_stderr(void);
+int w32_proxy_stderr_is_overlapped(void);
 void w32_finish_proxy_stderr(int);
 int w32_mux_is_console(int);
+int w32_mux_needs_relay(int);
 int w32_mux_flush_console(int);
 int w32_mux_write(int, const void *, size_t);
 int w32_mux_socket(int);

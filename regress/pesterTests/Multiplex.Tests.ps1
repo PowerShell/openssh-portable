@@ -53,6 +53,16 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             $Log | Should Not Contain "opening a separate connection"
         }
 
+        function Invoke-MuxRedirect {
+            param([string]$ClientArguments)
+            $prefix = "existing-prefix`r`n"
+            [IO.File]::WriteAllText($stdoutFile, $prefix + (' ' * 32768) + 'existing-tail')
+            $argsFile = Join-Path $testDir 'redirect-arguments.txt'
+            [IO.File]::WriteAllText($argsFile, $ClientArguments)
+            $helper = Join-Path $PSScriptRoot 'utilities\Invoke-MuxRedirect.ps1'
+            powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File $helper $sshExe $stdoutFile $argsFile $prefix.Length
+        }
+
         function Start-MuxMaster
         {
             param([string]$MasterLog)
@@ -485,6 +495,36 @@ Describe "E2E scenarios for connection multiplexing (ControlMaster)" -Tags "CI" 
             ssh -F NUL -S $controlPath -oControlMaster=auto -oControlPersist=30 -oBatchMode=yes -oConnectTimeout=3 -o "ProxyCommand=cmd.exe /d /c echo mux-proxy-diagnostic 1>&2" 127.0.0.1 2>$stderrFile
             $LASTEXITCODE | Should Be 255
             $stderrFile | Should Contain "^mux-proxy-diagnostic"
+        }
+
+        It "$tC.$tI - shared overlapped stdout and stderr preserve the passenger file position" -skip:$skip {
+            try {
+                $scriptText = "[Console]::Out.WriteLine('first-output'); [Console]::Error.WriteLine('second-output')"
+                $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($scriptText))
+                foreach ($mode in '-S none', ('-oControlMaster=auto -oControlPersist=30 -S "{0}"' -f $controlPath),
+                    ('-S "{0}"' -f $controlPath)) {
+                    Invoke-MuxRedirect ('-n -vv {0} test_target powershell.exe -NoProfile -EncodedCommand {1}' -f $mode, $encoded)
+                    $LASTEXITCODE | Should Be 0
+                    $data = [IO.File]::ReadAllText($stdoutFile)
+                    $data.StartsWith("existing-prefix`r`ndebug1:") | Should Be $true
+                    $data.EndsWith('existing-tail') | Should Be $true
+                    if ($mode -ne '-S none') { $data | Should Match 'master session id' }
+                    $stdoutFile | Should Contain '^first-output\s*$'
+                    $stdoutFile | Should Contain '^second-output\s*$'
+                    $data | Should Match 'Exit status|Received exit status'
+                }
+            } finally { ssh -S $controlPath -O exit test_target 2>$null }
+        }
+
+        It "$tC.$tI - proxy diagnostics reach an overlapped stderr file" -skip:$skip {
+            foreach ($mode in '-S none', ('-S "{0}" -oControlMaster=auto -oControlPersist=5' -f $controlPath)) {
+                Invoke-MuxRedirect ('-F NUL -E "{0}" {1} -oBatchMode=yes -o "ProxyCommand=cmd.exe /d /c echo mux-overlapped-diagnostic 1>&2" 127.0.0.1' -f $logFile, $mode)
+                $LASTEXITCODE | Should Be 255
+                $data = [IO.File]::ReadAllText($stdoutFile)
+                $data.StartsWith("existing-prefix`r`nmux-overlapped-diagnostic") | Should Be $true
+                $data.EndsWith('existing-tail') | Should Be $true
+                $stdoutFile | Should Contain '^mux-overlapped-diagnostic\s*$'
+            }
         }
 
         It "$tC.$tI - a supplied stdio transport stays in the foreground client" -skip:$skip {

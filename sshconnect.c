@@ -267,7 +267,8 @@ ssh_proxy_connect(struct ssh *ssh, const char *host, const char *host_arg,
 		fcntl(pout[0], F_SETFD, FD_CLOEXEC);
 
 		int errfd = -1;
-		if (options.control_persist && options.control_path != NULL &&
+		if (((options.control_persist && options.control_path != NULL) ||
+		    w32_proxy_stderr_is_overlapped()) &&
 		    (errfd = w32_start_proxy_stderr()) == -1)
 			fatal_f("cannot relay proxy stderr");
 		if (posix_spawn_file_actions_init(&actions) != 0 ||
