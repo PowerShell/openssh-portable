@@ -329,30 +329,44 @@ void
 test_build_exec_command()
 {
 	char *out;
+	int is_file_transfer;
 
 	TEST_START("arg is null");
-	out = build_exec_command(NULL);
+	out = build_exec_command(NULL, &is_file_transfer);
 	ASSERT_PTR_EQ(out, NULL);
+	ASSERT_INT_EQ(is_file_transfer, 0);
+	TEST_DONE();
+
+	TEST_START("ordinary command");
+	out = build_exec_command("echo hello", &is_file_transfer);
+	ASSERT_STRING_EQ(out, "echo hello");
+	ASSERT_INT_EQ(is_file_transfer, 0);
+	free(out);
 	TEST_DONE();
 
 	TEST_START("scp tests");
-	out = build_exec_command("sCp -arg");	
+	out = build_exec_command("sCp -arg", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "scp.exe -arg");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
-	out = build_exec_command("sCp.exe -arg1 -arg2");
+	out = build_exec_command("sCp.exe -arg1 -arg2", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "scp.exe -arg1 -arg2");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
 	TEST_DONE();
 
 	TEST_START("sftp tests");
-	out = build_exec_command("internal-sftp \"arg1 arg2\"");
+	out = build_exec_command("internal-sftp \"arg1 arg2\"", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "sftp-server.exe \"arg1 arg2\"");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
-	out = build_exec_command("SFTP-server.exe -arg");
+	out = build_exec_command("SFTP-server.exe -arg", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "sftp-server.exe -arg");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
-	out = build_exec_command("sftp-SERVER -arg");	
+	out = build_exec_command("sftp-SERVER -arg", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "sftp-server.exe -arg");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
 	TEST_DONE();
 }
