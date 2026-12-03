@@ -77,7 +77,7 @@ PSID get_sid(const char*);
 int am_system();
 int is_conpty_supported();
 int exec_command_with_pty(int * pid, char* cmd, int in, int out, int err, unsigned int col, unsigned int row, int ttyfd);
-char * build_exec_command(const char * command);
+char * build_exec_command(const char * command, int *is_file_transfer);
 char * build_commandline_string(const char* cmd, char *const argv[], BOOLEAN prepend_module_path);
 char* get_custom_lsa_package();
 wchar_t* get_final_path_by_handle(HANDLE h);

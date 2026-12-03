@@ -80,7 +80,7 @@ posix_spawnattr_getflags(const posix_spawnattr_t *attr, short *flags)
 int
 posix_spawnattr_setflags(posix_spawnattr_t *attr, short flags)
 {
-	if (flags != POSIX_SPAWN_SETPGROUP) {
+	if (flags & ~(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_WIN32_NO_WINDOW)) {
 		errno = ENOTSUP;
 		return -1;
 	}

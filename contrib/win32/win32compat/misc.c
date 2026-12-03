@@ -1777,13 +1777,14 @@ cleanup:
 
 /* Interpret scp and sftp executables*/
 char *
-build_exec_command(const char * command)
+build_exec_command(const char * command, int *is_file_transfer)
 {
 	enum cmd_type { CMD_OTHER, CMD_SFTP, CMD_SCP } command_type = CMD_OTHER;
 	char *cmd_sp = NULL;
 	int len = 0, command_len;
 	const char *command_args = NULL;
 
+	*is_file_transfer = 0;
 	if (!command)
 		return NULL;
 
@@ -1812,6 +1813,7 @@ build_exec_command(const char * command)
 			command_args = command + 3;
 	}
 
+	*is_file_transfer = command_type != CMD_OTHER;
 	len = command_len + 5; /* account for possible .exe addition and null term */
 	if ((cmd_sp = malloc(len)) == NULL) {
 		errno = ENOMEM;
