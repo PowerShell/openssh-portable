@@ -13,6 +13,7 @@
 
 #include "../test_helper/test_helper.h"
 #include "sshbuf.h"
+#include "umac.h"
 
 void mldsa_tests(void);
 void mlkem_tests(void);
@@ -101,9 +102,72 @@ get_json_string(struct sshbuf *content, const char *key, int consume)
 	return ret;
 }
 
+static void
+umac_tests(void)
+{
+	/*
+	 * RFC 4418 appendix vectors, with full UMAC-128 tags from
+	 * Nettle's testsuite/umac-test.c.
+	 */
+	static const struct {
+		long len;
+		const char *tag64;
+		const char *tag128;
+	} vectors[] = {
+		{ 0, "6e155fad26900be1",
+		    "32fedb100c79ad58f07ff7643cc60465" },
+		{ 3, "44b5cb542f220104",
+		    "185e4fe905cba7bd85e4c2dc3d117d8d" },
+		{ 1024, "26bf2f5d60118bd9",
+		    "7a54abe04af82d60fb298c3cbd195bcb" },
+		{ 32768, "27f8ef643b0d118d",
+		    "7b136bd911e4b734286ef2be501f2c3c" }
+	};
+	static const u_char key[16] = "abcdefghijklmnop";
+	union {
+		u_char bytes[16];
+		uint64_t align;
+	} tag;
+	union {
+		u_char bytes[8];
+		uint64_t align;
+	} nonce;
+	u_char msg[32768], expected[16];
+	struct umac_ctx *ctx;
+	size_t i;
+
+	memset(msg, 'a', sizeof(msg));
+	memcpy(nonce.bytes, "bcdefghi", sizeof(nonce.bytes));
+	for (i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+		TEST_START("UMAC-64 known answer");
+		test_subtest_info("message length %ld", vectors[i].len);
+		ASSERT_PTR_NE(ctx = umac_new(key), NULL);
+		ASSERT_INT_EQ(umac_update(ctx, msg, vectors[i].len), 1);
+		memset(tag.bytes, 0xa5, sizeof(tag.bytes));
+		ASSERT_INT_EQ(umac_final(ctx, tag.bytes, nonce.bytes), 1);
+		hex2bin(expected, vectors[i].tag64, 8);
+		ASSERT_MEM_EQ(tag.bytes, expected, 8);
+		ASSERT_MEM_FILLED_EQ(tag.bytes + 8, 0xa5, 8);
+		ASSERT_INT_EQ(umac_delete(ctx), 1);
+		TEST_DONE();
+
+		TEST_START("UMAC-128 known answer");
+		test_subtest_info("message length %ld", vectors[i].len);
+		ASSERT_PTR_NE(ctx = umac128_new(key), NULL);
+		ASSERT_INT_EQ(umac128_update(ctx, msg, vectors[i].len), 1);
+		memset(tag.bytes, 0xa5, sizeof(tag.bytes));
+		ASSERT_INT_EQ(umac128_final(ctx, tag.bytes, nonce.bytes), 1);
+		hex2bin(expected, vectors[i].tag128, sizeof(expected));
+		ASSERT_MEM_EQ(tag.bytes, expected, sizeof(expected));
+		ASSERT_INT_EQ(umac128_delete(ctx), 1);
+		TEST_DONE();
+	}
+}
+
 void
 tests(void)
 {
+	umac_tests();
 #ifdef USE_MLDSA
 	mldsa_tests();
 #endif

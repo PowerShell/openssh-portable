@@ -1717,11 +1717,6 @@
 /* disable inclusion of compatability definitions in CRT headers */
 #define __STDC__ 1
 
-#define umac128_new umac_new
-#define umac128_update umac_update
-#define umac_final umac128_final
-#define umac_delete umac128_delete
-
 #define HAVE_MBLEN 1
 
 #define _PATH_PRIVSEP_CHROOT_DIR "."
