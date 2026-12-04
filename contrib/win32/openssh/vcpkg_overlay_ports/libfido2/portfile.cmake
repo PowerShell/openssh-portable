@@ -7,6 +7,8 @@ vcpkg_from_github(
     PATCHES
         "fix_cmakelists.patch"
         "modify_output_name.patch"
+        # Remove when upgrading to a libfido2 release containing Yubico/libfido2#1025.
+        "fix-msvc-flexible-array.patch"
 )
 
 string(COMPARE EQUAL "${VCPKG_LIBRARY_LINKAGE}" "static" LIBFIDO2_BUILD_STATIC)
