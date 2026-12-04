@@ -1,0 +1,16 @@
+Backport https://github.com/Yubico/libfido2/pull/1025.
+Remove the unused flexible array member to fix MSVC warning C4815.
+Remove this patch when upgrading to a libfido2 release containing the fix.
+
+diff --git a/src/fido/types.h b/src/fido/types.h
+index 158738d56..cd0e5a365 100644
+--- a/src/fido/types.h
++++ b/src/fido/types.h
+@@ -124,7 +124,6 @@ PACKED_TYPE(fido_attcred_raw_t,
+ struct fido_attcred_raw {
+ 	unsigned char aaguid[16]; /* credential's aaguid */
+ 	uint16_t      id_len;     /* credential id length */
+-	uint8_t       body[];     /* credential id + pubkey */
+ })
+ 
+ typedef struct fido_attcred {
