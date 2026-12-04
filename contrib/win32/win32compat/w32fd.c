@@ -1354,8 +1354,12 @@ posix_spawn_internal(pid_t *pidp, const char *path, const posix_spawn_file_actio
 		return -1;
 	}
 
-	if (attrp && attrp->flags == POSIX_SPAWN_SETPGROUP)
-		sc_flags = CREATE_NEW_PROCESS_GROUP;
+	if (attrp) {
+		if (attrp->flags & POSIX_SPAWN_SETPGROUP)
+			sc_flags |= CREATE_NEW_PROCESS_GROUP;
+		if (attrp->flags & POSIX_SPAWN_WIN32_NO_WINDOW)
+			sc_flags |= CREATE_NO_WINDOW;
+	}
 
 	/* prepare handles */
 	memset(stdio_handles, 0, sizeof(stdio_handles));
