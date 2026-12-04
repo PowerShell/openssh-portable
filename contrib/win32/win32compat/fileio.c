@@ -46,6 +46,9 @@
 #include "misc_internal.h"
 #include "debug.h"
 #include <Sddl.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
 
 /* internal read buffer size */
 #define READ_BUFFER_SIZE 100*1024
@@ -81,6 +84,8 @@ struct createFile_flags {
 int syncio_initiate_read(struct w32_io* pio);
 int syncio_initiate_write(struct w32_io* pio, DWORD num_bytes);
 int syncio_close(struct w32_io* pio);
+static wchar_t *afunix_pipe_name(const char *sun_path);
+static PSID pipe_logon_sid(void);
 
 /* maps Win32 error to errno */
 int
@@ -133,11 +138,14 @@ fileio_connect(struct w32_io* pio, char* name)
 		goto cleanup;
 	}
 
-	if ((name_w = utf8_to_utf16(name)) == NULL) {
+	ULONGLONG deadline = GetTickCount64() + pio->mux_timeout_ms;
+	if (pio->mux_timeout_ms)
+		name_w = afunix_pipe_name(name);
+	else if ((name_w = utf8_to_utf16(name)) == NULL)
 		errno = ENOMEM;
+	if (name_w == NULL)
 		return -1;
-	}
-	
+
 	do {
 		h = CreateFileW(name_w, GENERIC_READ | GENERIC_WRITE, 0,
 			NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
@@ -147,9 +155,20 @@ fileio_connect(struct w32_io* pio, char* name)
 		if (GetLastError() != ERROR_PIPE_BUSY)
 			break;
 	
-		debug4("waiting for agent connection, retrying after 1 sec");
-		if ((ret = wait_for_any_event(NULL, 0, 1000) != 0) != 0)
+		DWORD delay = 1000;
+		if (pio->mux_timeout_ms) {
+			ULONGLONG now = GetTickCount64();
+			if (now >= deadline) {
+				errno = ETIMEDOUT;
+				ret = -1;
+				goto cleanup;
+			}
+			delay = (DWORD)min(50, deadline - now);
+		}
+		if (wait_for_any_event(NULL, 0, delay) == -1) {
+			ret = -1;
 			goto cleanup;
+		}
 	} while(1);
 
 	if (h == INVALID_HANDLE_VALUE) {
@@ -178,6 +197,352 @@ cleanup:
 	return ret;
 }
 
+/*
+ * AF_UNIX stream sockets are emulated over named pipes.
+ * A path that is not already a pipe name (\\.\pipe\...) is mapped onto
+ * one deterministically so that server (bind) and client (connect)
+ * arrive at the same pipe name from the same sun_path.
+ */
+#define AFUNIX_PIPE_PREFIX L"\\\\.\\pipe\\"
+#define AFUNIX_PIPE_PREFIX_LEN 9
+/* pipe name component (after \\.\pipe\) is limited to 256 chars */
+#define AFUNIX_PIPE_NAME_MAX 256
+
+/* per-listener state, hangs off pio->internal.context */
+struct afunix_listener_state {
+	wchar_t *pipe_name;
+	PSECURITY_DESCRIPTOR sd;	/* logon + SYSTEM only */
+	BOOL connect_pending;		/* overlapped ConnectNamedPipe outstanding */
+	BOOL client_connected;		/* connection completed, awaiting accept() */
+};
+
+static wchar_t *
+afunix_pipe_name(const char *sun_path)
+{
+	wchar_t *path_w = NULL, *full = NULL, *ret = NULL, *p;
+	PSID sid = NULL;
+	HCRYPTPROV provider = 0;
+	HCRYPTHASH hash = 0;
+	BYTE digest[32];
+	DWORD size = sizeof(digest), token_size;
+	HANDLE token = NULL;
+	TOKEN_STATISTICS stats;
+	size_t i, len;
+	static const wchar_t hex[] = L"0123456789abcdef";
+
+	if ((path_w = utf8_to_utf16(sun_path)) == NULL) {
+		errno = ENOMEM;
+		return NULL;
+	}
+
+	for (p = path_w; *p; p++)
+		if (*p == L'/')
+			*p = L'\\';
+
+	if (_wcsnicmp(path_w, AFUNIX_PIPE_PREFIX, AFUNIX_PIPE_PREFIX_LEN) == 0) {
+		if (wcslen(path_w) - AFUNIX_PIPE_PREFIX_LEN > AFUNIX_PIPE_NAME_MAX) {
+			free(path_w);
+			errno = ENAMETOOLONG;
+			return NULL;
+		}
+		return path_w;
+	}
+
+	/* Preserve path boundaries and resolve relative paths before hashing.
+	 * The SID namespaces filesystem-style paths per logon. Case is preserved;
+	 * literal pipe names above retain their existing Windows semantics. */
+	if ((full = _wfullpath(NULL, path_w, 0)) == NULL ||
+	    (sid = pipe_logon_sid()) == NULL)
+		goto done;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) ||
+	    !GetTokenInformation(token, TokenStatistics, &stats, sizeof(stats), &token_size) ||
+	    !CryptAcquireContextW(&provider, NULL, NULL, PROV_RSA_AES,
+	    CRYPT_VERIFYCONTEXT) ||
+	    !CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) ||
+	    !CryptHashData(hash, (BYTE *)full,
+	    (DWORD)((wcslen(full) + 1) * sizeof(wchar_t)), 0) ||
+	    !CryptHashData(hash, sid, GetLengthSid(sid), 0) ||
+	    !CryptHashData(hash, (BYTE *)&stats.AuthenticationId, sizeof(LUID), 0) ||
+	    !CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0)) {
+		errno = EIO;
+		goto done;
+	}
+	len = AFUNIX_PIPE_PREFIX_LEN + wcslen(L"openssh-uds-v3-");
+	if ((ret = calloc(len + sizeof(digest) * 2 + 1, sizeof(wchar_t))) == NULL) {
+		errno = ENOMEM;
+		goto done;
+	}
+	wcscpy_s(ret, len + 1, AFUNIX_PIPE_PREFIX L"openssh-uds-v3-");
+	for (i = 0; i < sizeof(digest); i++) {
+		ret[len + i * 2] = hex[digest[i] >> 4];
+		ret[len + i * 2 + 1] = hex[digest[i] & 15];
+	}
+done:
+	if (token)
+		CloseHandle(token);
+	if (hash)
+		CryptDestroyHash(hash);
+	if (provider)
+		CryptReleaseContext(provider, 0);
+	free(sid);
+	free(full);
+	free(path_w);
+	return ret;
+}
+
+/* issue an overlapped ConnectNamedPipe on the current listener instance */
+static int
+afunix_listener_arm(struct w32_io* pio)
+{
+	struct afunix_listener_state* state = (struct afunix_listener_state*)pio->internal.context;
+
+	ResetEvent(pio->read_overlapped.hEvent);
+	if (ConnectNamedPipe(WINHANDLE(pio), &pio->read_overlapped)) {
+		state->client_connected = TRUE;
+		SetEvent(pio->read_overlapped.hEvent);
+		return 0;
+	}
+	switch (GetLastError()) {
+	case ERROR_IO_PENDING:
+		state->connect_pending = TRUE;
+		return 0;
+	case ERROR_PIPE_CONNECTED:
+		state->client_connected = TRUE;
+		SetEvent(pio->read_overlapped.hEvent);
+		return 0;
+	default:
+		errno = errno_from_Win32LastError();
+		debug3("afunix listener - ConnectNamedPipe() ERROR:%d, io:%p", GetLastError(), pio);
+		return -1;
+	}
+}
+
+static HANDLE
+afunix_create_instance(struct afunix_listener_state* state, BOOL first)
+{
+	SECURITY_ATTRIBUTES sa;
+	HANDLE h;
+	DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+
+	if (first)
+		open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.nLength = sizeof(sa);
+	sa.lpSecurityDescriptor = state->sd;
+	sa.bInheritHandle = FALSE;
+
+	h = CreateNamedPipeW(state->pipe_name, open_mode,
+		PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_WAIT,
+		PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, &sa);
+
+	if (h == INVALID_HANDLE_VALUE) {
+		DWORD win32_error = GetLastError();
+		debug3("afunix - CreateNamedPipe(%ls) ERROR:%d", state->pipe_name, win32_error);
+		/* pipe already owned by another process */
+		if (win32_error == ERROR_ACCESS_DENIED || win32_error == ERROR_PIPE_BUSY)
+			errno = EADDRINUSE;
+		else
+			errno = errno_from_Win32Error(win32_error);
+	}
+	return h;
+}
+
+/* Restrict named endpoints to the creating logon. Service tokens without
+ * a logon SID use their account SID; mux admission also checks the LUID. */
+static PSID
+pipe_logon_sid(void)
+{
+	HANDLE token;
+	TOKEN_GROUPS *groups = NULL;
+	PSID sid = NULL;
+	DWORD size = 0;
+
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+		return NULL;
+	GetTokenInformation(token, TokenGroups, NULL, 0, &size);
+	if (size == 0 || (groups = malloc(size)) == NULL ||
+	    !GetTokenInformation(token, TokenGroups, groups, size, &size))
+		goto out;
+	for (DWORD i = 0; i < groups->GroupCount; i++) {
+		if ((groups->Groups[i].Attributes & SE_GROUP_LOGON_ID) != SE_GROUP_LOGON_ID)
+			continue;
+		size = GetLengthSid(groups->Groups[i].Sid);
+		if ((sid = malloc(size)) != NULL && !CopySid(size, sid, groups->Groups[i].Sid)) {
+			free(sid);
+			sid = NULL;
+		}
+		goto out;
+	}
+	sid = get_sid(NULL);
+out:
+	free(groups);
+	CloseHandle(token);
+	return sid;
+}
+
+static PSECURITY_DESCRIPTOR
+private_pipe_sd(void)
+{
+	PSID sid = pipe_logon_sid();
+	wchar_t *name = NULL, sddl[SDDL_LENGTH];
+	PSECURITY_DESCRIPTOR sd = NULL;
+
+	if (sid != NULL && ConvertSidToStringSidW(sid, &name) &&
+	    swprintf_s(sddl, SDDL_LENGTH, L"D:P(A;;GA;;;SY)(A;;GA;;;%s)", name) > 0)
+		ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl,
+		    SDDL_REVISION_1, &sd, NULL);
+	LocalFree(name);
+	free(sid);
+	return sd;
+}
+
+/* bind() on an AF_UNIX socket - creates the first pipe instance */
+int
+fileio_afunix_bind(struct w32_io* pio, const char* sun_path)
+{
+	struct afunix_listener_state* state = NULL;
+	HANDLE h = INVALID_HANDLE_VALUE;
+	int ret = -1;
+
+	if (WINHANDLE(pio) != 0 && WINHANDLE(pio) != INVALID_HANDLE_VALUE) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	if ((state = calloc(1, sizeof(*state))) == NULL) {
+		errno = ENOMEM;
+		return -1;
+	}
+
+	if ((state->pipe_name = afunix_pipe_name(sun_path)) == NULL)
+		goto cleanup;
+
+	if ((state->sd = private_pipe_sd()) == NULL) {
+		errno = EACCES;
+		goto cleanup;
+	}
+
+	if ((h = afunix_create_instance(state, TRUE)) == INVALID_HANDLE_VALUE)
+		goto cleanup;
+
+	pio->handle = h;
+	pio->internal.context = state;
+	pio->internal.state = SOCK_BOUND;	/* tag checked by fileio_close */
+	ret = 0;
+
+cleanup:
+	if (ret != 0 && state) {
+		if (state->pipe_name)
+			free(state->pipe_name);
+		if (state->sd)
+			LocalFree(state->sd);
+		free(state);
+	}
+	return ret;
+}
+
+/* listen() on a bound AF_UNIX socket - starts accepting connections */
+int
+fileio_afunix_listen(struct w32_io* pio, int backlog)
+{
+	struct afunix_listener_state* state = (struct afunix_listener_state*)pio->internal.context;
+
+	if (state == NULL || WINHANDLE(pio) == 0 || WINHANDLE(pio) == INVALID_HANDLE_VALUE) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	if ((pio->read_overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL)) == NULL) {
+		errno = ENOMEM;
+		return -1;
+	}
+
+	if (afunix_listener_arm(pio) != 0) {
+		CloseHandle(pio->read_overlapped.hEvent);
+		pio->read_overlapped.hEvent = NULL;
+		return -1;
+	}
+
+	pio->internal.state = SOCK_LISTENING;
+	return 0;
+}
+
+/* select() readiness check for a listening AF_UNIX socket */
+BOOL
+fileio_afunix_listener_ready(struct w32_io* pio)
+{
+	struct afunix_listener_state* state = (struct afunix_listener_state*)pio->internal.context;
+	DWORD bytes;
+
+	if (state == NULL)
+		return FALSE;
+	if (state->client_connected)
+		return TRUE;
+	if (!state->connect_pending)
+		return FALSE;
+
+	if (GetOverlappedResult(WINHANDLE(pio), &pio->read_overlapped, &bytes, FALSE)) {
+		state->connect_pending = FALSE;
+		state->client_connected = TRUE;
+		return TRUE;
+	}
+	if (GetLastError() == ERROR_IO_INCOMPLETE)
+		return FALSE;
+
+	/*
+	 * connection attempt failed (client vanished). Report ready anyway;
+	 * accept() hands out the dead pipe and reads on it return EOF, matching
+	 * socket semantics for a connection that was closed right after accept.
+	 */
+	state->connect_pending = FALSE;
+	state->client_connected = TRUE;
+	return TRUE;
+}
+
+/* accept() on a listening AF_UNIX socket. Caller ensures a client is connected */
+struct w32_io*
+fileio_afunix_accept(struct w32_io* pio)
+{
+	struct afunix_listener_state* state = (struct afunix_listener_state*)pio->internal.context;
+	struct w32_io* accepted = NULL;
+	HANDLE connected, next;
+
+	if (state == NULL || !fileio_afunix_listener_ready(pio)) {
+		errno = EAGAIN;
+		return NULL;
+	}
+
+	if ((accepted = malloc(sizeof(struct w32_io))) == NULL) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	memset(accepted, 0, sizeof(struct w32_io));
+
+	/* stand up the next instance before handing out the connected one */
+	if ((next = afunix_create_instance(state, FALSE)) == INVALID_HANDLE_VALUE) {
+		free(accepted);
+		return NULL;
+	}
+	connected = WINHANDLE(pio);
+	state->client_connected = FALSE;
+	pio->handle = next;
+	if (afunix_listener_arm(pio) != 0) {
+		CloseHandle(next);
+		pio->handle = connected;
+		state->client_connected = TRUE;
+		SetEvent(pio->read_overlapped.hEvent);
+		free(accepted);
+		return NULL;
+	}
+
+	accepted->mux_timeout_ms = pio->mux_timeout_ms;
+	accepted->fd_flags = FD_CLOEXEC;
+	accepted->handle = connected;
+	accepted->type = NONSOCK_FD;
+	return accepted;
+}
+
 /* used to name named pipes used to implement pipe() */
 static int pipe_counter = 0;
 
@@ -187,12 +552,17 @@ static int pipe_counter = 0;
  * to it. These handles are associated with read end and write end of the pipe
  */
 int
-fileio_pipe(struct w32_io* pio[2], int duplex)
+fileio_pipe(struct w32_io* pio[2], int duplex, enum w32_pipe_kind kind)
 {
 	HANDLE read_handle = INVALID_HANDLE_VALUE, write_handle = INVALID_HANDLE_VALUE;
 	struct w32_io *pio_read = NULL, *pio_write = NULL;
-	char pipe_name[PATH_MAX];
+	char pipe_name[128];
 	SECURITY_ATTRIBUTES sec_attributes;
+	PSECURITY_DESCRIPTOR sd = NULL;
+	DWORD nonce[4], peer;
+	BOOL private_pair = kind != PIPE_ORDINARY;
+	DWORD flags = kind == PIPE_PROXY_STDERR ? 0 : FILE_FLAG_OVERLAPPED;
+	DWORD mode = PIPE_TYPE_BYTE | PIPE_WAIT;
 
 	if (pio == NULL) {
 		errno = EINVAL;
@@ -200,22 +570,33 @@ fileio_pipe(struct w32_io* pio[2], int duplex)
 		return -1;
 	}
 
-	/* create name for named pipe */
-	if (-1 == sprintf_s(pipe_name, PATH_MAX, "\\\\.\\Pipe\\W32PosixPipe.%08x.%08x",
+	if (private_pair) {
+		if ((sd = private_pipe_sd()) == NULL ||
+		    BCryptGenRandom(NULL, (PUCHAR)nonce, sizeof(nonce),
+		    BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+			errno = EIO;
+			goto error;
+		}
+		sprintf_s(pipe_name, sizeof(pipe_name),
+		    "\\\\.\\pipe\\openssh-relay-%08lx%08lx%08lx%08lx",
+		    nonce[0], nonce[1], nonce[2], nonce[3]);
+		flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+		mode |= PIPE_REJECT_REMOTE_CLIENTS;
+	} else if (-1 == sprintf_s(pipe_name, sizeof(pipe_name), "\\\\.\\Pipe\\W32PosixPipe.%08x.%08x",
 		GetCurrentProcessId(), pipe_counter++)) {
 		errno = EOTHER;
 		debug3("pipe - ERROR sprintf_s %d", errno);
 		goto error;
 	}
 
-	sec_attributes.bInheritHandle = TRUE;
-	sec_attributes.lpSecurityDescriptor = NULL;
+	sec_attributes.bInheritHandle = !private_pair;
+	sec_attributes.lpSecurityDescriptor = sd;
 	sec_attributes.nLength = sizeof(sec_attributes);
 
 	/* create named pipe */
 	write_handle = CreateNamedPipeA(pipe_name,
-		(duplex ? PIPE_ACCESS_DUPLEX : PIPE_ACCESS_OUTBOUND ) | FILE_FLAG_OVERLAPPED,
-		PIPE_TYPE_BYTE | PIPE_WAIT,
+		(duplex ? PIPE_ACCESS_DUPLEX : PIPE_ACCESS_OUTBOUND ) | flags,
+		mode,
 		1,
 		4096,
 		4096,
@@ -233,7 +614,7 @@ fileio_pipe(struct w32_io* pio[2], int duplex)
 		0,
 		&sec_attributes,
 		OPEN_EXISTING,
-		FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+		FILE_FLAG_OVERLAPPED | (private_pair ? SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION : 0),
 		NULL);
 	if (read_handle == INVALID_HANDLE_VALUE) {
 		errno = errno_from_Win32LastError();
@@ -241,6 +622,12 @@ fileio_pipe(struct w32_io* pio[2], int duplex)
 		goto error;
 	}
 
+	if (private_pair &&
+	    (!GetNamedPipeServerProcessId(read_handle, &peer) || peer != GetCurrentProcessId() ||
+	    !GetNamedPipeClientProcessId(write_handle, &peer) || peer != GetCurrentProcessId())) {
+		errno = EPERM;
+		goto error;
+	}
 	/* create w32_io objects encapsulating above handles */
 	pio_read = (struct w32_io*)malloc(sizeof(struct w32_io));
 	pio_write = (struct w32_io*)malloc(sizeof(struct w32_io));
@@ -259,12 +646,14 @@ fileio_pipe(struct w32_io* pio[2], int duplex)
 
 	pio[0] = pio_read;
 	pio[1] = pio_write;
+	LocalFree(sd);
 	return 0;
 
 error:
-	if (read_handle)
+	LocalFree(sd);
+	if (read_handle != INVALID_HANDLE_VALUE)
 		CloseHandle(read_handle);
-	if (write_handle)
+	if (write_handle != INVALID_HANDLE_VALUE)
 		CloseHandle(write_handle);
 	if (pio_read)
 		free(pio_read);
@@ -576,6 +965,14 @@ fileio_ReadFileEx(struct w32_io* pio, unsigned int bytes_requested)
 	return 0;
 }
 
+/* The native handle mode controls file/device I/O, including NUL. Only
+ * actual console handles require the terminal worker regardless of mode. */
+static BOOL
+fileio_uses_sync_io(struct w32_io *pio)
+{
+	return pio->type == NONSOCK_SYNC_FD || w32_handle_is_console(pio->handle);
+}
+
 /* read() implementation */
 int
 fileio_read(struct w32_io* pio, void *dst, size_t max_bytes)
@@ -600,7 +997,7 @@ fileio_read(struct w32_io* pio, void *dst, size_t max_bytes)
 	}
 
 	if (fileio_is_io_available(pio, TRUE) == FALSE) {
-		if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR) {
+		if (fileio_uses_sync_io(pio)) {
 			if (-1 == syncio_initiate_read(pio))
 				return -1;
 		} else {
@@ -612,9 +1009,8 @@ fileio_read(struct w32_io* pio, void *dst, size_t max_bytes)
 					errno = 0;
 					return 0;
 				}
-				/* on W2012, ReadFileEx on file throws a synchronous EOF error*/
-				else if ((FILETYPE(pio) == FILE_TYPE_DISK)
-					&& (errno == ERROR_HANDLE_EOF)) {
+				/* NUL and some disk files report EOF at submission. */
+				else if (errno == ERROR_HANDLE_EOF) {
 					debug3("read - no more data, io:%p", pio);
 					errno = 0;
 					return 0;
@@ -753,7 +1149,7 @@ fileio_write(struct w32_io* pio, const void *buf, size_t max_bytes)
 	}
 
 	if (pio->write_details.buf == NULL) {
-		pio->write_details.buf = malloc(WRITE_BUFFER_SIZE + 1);
+		pio->write_details.buf = malloc(WRITE_BUFFER_SIZE + sizeof(pio->utf8_tail) + 1);
 		if (pio->write_details.buf == NULL) {
 			errno = ENOMEM;
 			debug3("write - ERROR:%d, io:%p", errno, pio);
@@ -768,7 +1164,7 @@ fileio_write(struct w32_io* pio, const void *buf, size_t max_bytes)
 		return -1;
 	}
 
-	if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR) {
+	if (fileio_uses_sync_io(pio)) {
 		if (syncio_initiate_write(pio, bytes_copied) == 0) {
 			pio->write_details.pending = TRUE;
 			pio->write_details.remaining = bytes_copied;
@@ -1063,7 +1459,7 @@ fileio_on_select(struct w32_io* pio, BOOL rd)
 
 	if (!pio->read_details.pending && !fileio_is_io_available(pio, rd))
 		/* initiate read, record any error so read() will pick up */
-		if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR) {
+		if (fileio_uses_sync_io(pio)) {
 			if (syncio_initiate_read(pio) != 0) {
 				pio->read_details.error = errno;
 				errno = 0;
@@ -1082,8 +1478,37 @@ int
 fileio_close(struct w32_io* pio)
 {
 	debug4("fileclose - pio:%p", pio);
+	if (pio->mux_peer != NULL)
+		CloseHandle(pio->mux_peer);
 
-	if (pio->type == NONSOCK_SYNC_FD || FILETYPE(pio) == FILE_TYPE_CHAR)
+	/* bound/listening AF_UNIX socket emulated over named pipes */
+	if (pio->internal.state == SOCK_BOUND ||
+	    pio->internal.state == SOCK_LISTENING) {
+		struct afunix_listener_state* state =
+		    (struct afunix_listener_state*)pio->internal.context;
+		if (WINHANDLE(pio) != 0 && WINHANDLE(pio) != INVALID_HANDLE_VALUE) {
+			if (state->connect_pending) {
+				DWORD bytes;
+				/* Cancellation is asynchronous, including when accept races
+				 * with close. Keep OVERLAPPED and its event alive until done. */
+				CancelIoEx(WINHANDLE(pio), &pio->read_overlapped);
+				GetOverlappedResult(WINHANDLE(pio),
+				    &pio->read_overlapped, &bytes, TRUE);
+			}
+			CloseHandle(WINHANDLE(pio));
+		}
+		if (pio->read_overlapped.hEvent)
+			CloseHandle(pio->read_overlapped.hEvent);
+		if (state->pipe_name)
+			free(state->pipe_name);
+		if (state->sd)
+			LocalFree(state->sd);
+		free(state);
+		free(pio);
+		return 0;
+	}
+
+	if (fileio_uses_sync_io(pio))
 		return syncio_close(pio);
 
 	/* handle can be null on AF_UNIX sockets that are not yet connected */
@@ -1108,9 +1533,12 @@ fileio_close(struct w32_io* pio)
 		if (0 != wait_for_any_event(NULL, 0, INFINITE))
 			return -1;
 
-	CancelIo(WINHANDLE(pio));
-	/* let queued APCs (if any) drain */
-	SleepEx(0, TRUE);
+	/* ReadFileEx owns the buffer and OVERLAPPED until its APC has run. */
+	if (pio->read_details.pending) {
+		CancelIoEx(WINHANDLE(pio), &pio->read_overlapped);
+		while (pio->read_details.pending)
+			SleepEx(INFINITE, TRUE);
+	}
 	CloseHandle(WINHANDLE(pio));
 	if (pio->read_details.buf)
 		free(pio->read_details.buf);

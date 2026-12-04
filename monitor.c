@@ -156,11 +156,7 @@ static char *hostbased_cuser = NULL;
 static char *hostbased_chost = NULL;
 static char *auth_method = "unknown";
 static char *auth_submethod = NULL;
-#ifdef WINDOWS
 static size_t session_id2_len = 0;
-#else
-static u_int session_id2_len = 0;
-#endif /* WINDOWS */
 static u_char *session_id2 = NULL;
 static pid_t monitor_child_pid;
 static int auth_attempted = 0;
@@ -1894,7 +1890,8 @@ monitor_send_keystate(struct monitor *pmonitor) {
 void
 monitor_recv_keystate(struct monitor*pmonitor) {
 	struct sshbuf *m;
-	u_char *cp, ver;
+	const u_char *cp;
+	u_char ver;
 	size_t len;
 	int r;
 
@@ -1988,7 +1985,7 @@ monitor_apply_keystate(struct ssh *ssh, struct monitor *pmonitor)
 	if ((kex = ssh->kex) == NULL)
 		fatal_f("internal error: ssh->kex == NULL");
 	if (session_id2_len != sshbuf_len(ssh->kex->session_id)) {
-		fatal_f("incorrect session id length %zu (expected %u)",
+		fatal_f("incorrect session id length %zu (expected %zu)",
 		    sshbuf_len(ssh->kex->session_id), session_id2_len);
 	}
 

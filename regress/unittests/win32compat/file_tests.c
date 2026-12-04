@@ -208,13 +208,32 @@ void file_simple_fileio()
 		ASSERT_INT_EQ(retValue, 0);
 	}
 	
+	TEST_DONE();
+
+	TEST_START("service stdio on the null device");
 	{
-		// test null device 
+		struct timeval timeout = { 2, 0 };
+		fd_set readable;
+		int copy;
+
+		/* Service startup fills missing standard fds with this handle.
+		 * Duplicates must accept writes and return EOF on reads. */
 		FILE *fp = fopen("/dev/null", "r");
 		ASSERT_PTR_NE(fp, NULL);
-
-		f = open("/dev/null", O_RDONLY);
+		ASSERT_INT_EQ(fclose(fp), 0);
+		f = open("/dev/null", O_RDWR);
 		ASSERT_INT_NE(f, -1);
+		copy = dup(f);
+		ASSERT_INT_NE(copy, -1);
+		ASSERT_INT_EQ(close(f), 0);
+		ASSERT_INT_EQ(write(copy, "log", 3), 3);
+		ASSERT_INT_EQ(read(copy, small_read_buf, sizeof(small_read_buf)), 0);
+		ASSERT_INT_EQ(fcntl(copy, F_SETFL, O_NONBLOCK), 0);
+		FD_ZERO(&readable);
+		FD_SET(copy, &readable);
+		ASSERT_INT_EQ(select(copy + 1, &readable, NULL, NULL, &timeout), 1);
+		ASSERT_INT_EQ(read(copy, small_read_buf, sizeof(small_read_buf)), 0);
+		ASSERT_INT_EQ(close(copy), 0);
 	}
 
 	TEST_DONE();
@@ -443,6 +462,14 @@ file_miscellaneous_tests()
 	ASSERT_INT_NE(f, -1);
 	int f1 = dup(f);
 	ASSERT_INT_NE(f1, -1);
+	ASSERT_INT_EQ(dup2(f, f), f);
+	ASSERT_INT_EQ(dup2(f, MAX_FDS), -1);
+	ASSERT_INT_EQ(errno, EBADF);
+	ASSERT_INT_EQ(dup2(-1, f1), -1);
+	ASSERT_INT_EQ(errno, EBADF);
+	ASSERT_INT_EQ(write(f1, "a", 1), 1);
+	ASSERT_INT_EQ(dup2(f, f1), f1);
+	ASSERT_INT_EQ(write(f, "b", 1), 1);
 	HANDLE h = w32_fd_to_handle(f);
 	ASSERT_HANDLE(h);
 	close(f);
@@ -688,9 +715,41 @@ file_link_tests()
 	_wsystem(L"RD /S /Q win32compat-tmp >NUL 2>&1");
 }
 
+DWORD console_utf8_chunk(char *, DWORD, char [3], DWORD *);
+
+static void
+console_utf8_tests(void)
+{
+	const char *characters[] = { "\xc2\xa3", "\xe2\x82\xac", "\xf0\x9f\x99\x82" };
+	char buf[8192 + 3], tail[3];
+	DWORD len, n;
+
+	TEST_START("console UTF-8 at every split across an 8 KiB write");
+	for (size_t i = 0; i < sizeof(characters) / sizeof(characters[0]); i++) {
+		len = (DWORD)strlen(characters[i]);
+		for (DWORD split = 1; split < len; split++) {
+			n = 0;
+			memset(buf, 'a', 8192 - split);
+			memcpy(buf + 8192 - split, characters[i], split);
+			ASSERT_INT_EQ(console_utf8_chunk(buf, 8192, tail, &n), 8192 - split);
+			ASSERT_INT_EQ(n, split);
+			memcpy(buf, characters[i] + split, len - split);
+			buf[len - split] = '\0';
+			ASSERT_INT_EQ(console_utf8_chunk(buf, len - split + 1, tail, &n), len + 1);
+			ASSERT_MEM_EQ(buf, characters[i], len + 1);
+			ASSERT_INT_EQ(n, 0);
+		}
+	}
+	memcpy(buf, "\xed\xa0", 2); /* can't start a Unicode scalar */
+	ASSERT_INT_EQ(console_utf8_chunk(buf, 2, tail, &n), 2);
+	ASSERT_INT_EQ(n, 0);
+	TEST_DONE();
+}
+
 void
 file_tests()
 {
+	console_utf8_tests();
 	file_simple_fileio();
 	file_simple_fileio_mode();
 	file_blocking_io_tests();

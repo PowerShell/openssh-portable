@@ -3,9 +3,9 @@
 
 tid="connection multiplexing"
 
-if [ "$os" == "windows" ]; then
-	# Windows, ssh.exe -S option is not supported on windows
-	echo "skipped, not applicable on windows OS"
+if [ "$os" = "windows" ]; then
+	# The Windows mux suite exercises named pipes and console handles.
+	echo "skipped, covered by Multiplex.Tests.ps1 on Windows"
 	exit 0
 fi
 
@@ -36,14 +36,34 @@ start_sshd
 start_mux_master()
 {
 	trace "start master, fork to background"
-	${SSH} -Nn2 -MS$CTL -F $OBJ/ssh_config -oSendEnv="_XXX_TEST" somehost \
-	    -E $TEST_REGRESS_LOGFILE 2>&1 &
+	${SSH} -Nn2 -MS$CTL -F $OBJ/ssh_config -E "$TEST_REGRESS_LOGFILE" \
+	    -oSendEnv="_XXX_TEST" "$@" somehost 2>&1 &
 	# NB. $SSH_PID will be killed by test-exec.sh:cleanup on fatal errors.
 	SSH_PID=$!
 	wait_for_mux_master_ready
 }
 
-start_mux_master
+# The harness sshd already listens here. A failed bind must not be recorded
+# as a live forward or a subsequent mux request will falsely report success.
+busy_forward="127.0.0.1:$PORT:127.0.0.1:$PORT"
+start_mux_master -oExitOnForwardFailure=no -L "$busy_forward" -R "$busy_forward"
+$SSH -F "$OBJ/ssh_config" -S "$CTL" -Oforward -L "$busy_forward" otherhost \
+    >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "unbound local forward reported success"
+$SSH -F "$OBJ/ssh_config" -S "$CTL" -Oforward -R "$busy_forward" otherhost \
+    >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "unbound remote forward reported success"
+
+# A live master can still open the session when an optional forward fails.
+# The proxy would fail if the passenger attempted a second SSH connection.
+for policy in no yes; do
+	r=0
+	$SSH -F "$OBJ/ssh_config" -S "$CTL" -oProxyCommand=false \
+	    -oExitOnForwardFailure=$policy -L "$busy_forward" otherhost exit 42 || r=$?
+	case "$policy:$r" in no:42|yes:255) ;; *) fail "forward failure ($policy): $r";; esac
+done
+
+verbose "test $tid: key listing with a live master"
+$SSH -Z -F "$OBJ/ssh_config" -S "$CTL" otherhost exit 42 \
+    >"$COPY" || fail "key listing opened a mux session"
 
 verbose "test $tid: setenv"
 trace "setenv over multiplexed connection"
@@ -145,6 +165,10 @@ ${SSH} -F $OBJ/ssh_config -S $CTL -Oforward -L $P:localhost:$PORT otherhost \
 sleep 1  # XXX remove once race fixed
 ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
      || fail "connect to local forward port failed"
+# This local listener occupies the remote bind address on the loopback test
+# server. The later remote forward to $PORT must use its new destination.
+${SSH} -F $OBJ/ssh_config -S $CTL -Oforward -R $P:localhost:1 otherhost \
+     >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "occupied remote port reported success"
 ${SSH} -F $OBJ/ssh_config -S $CTL -Ocancel -L $P:localhost:$PORT otherhost \
      || fail "cancel local forward failed"
 ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
@@ -158,6 +182,8 @@ ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
      || fail "connect to remote forwarded port failed"
 ${SSH} -F $OBJ/ssh_config -S $CTL -Ocancel -R $P:localhost:$PORT otherhost \
      || fail "cancel remote forward failed"
+${SSH} -F $OBJ/ssh_config -S $CTL -Ocancel -R $P:localhost:$PORT otherhost \
+     >>"$TEST_REGRESS_LOGFILE" 2>&1 && fail "absent remote forward cancelled"
 ${SSH} -F $OBJ/ssh_config -p$P otherhost true \
      && fail "remote forward port still listening"
 
@@ -215,7 +241,47 @@ echo ciphers aes128-ctr >>$OBJ/ssh_config
 # Restart master and test -O stop command with master using -N
 verbose "test $tid: cmd stop"
 trace "restart master, fork to background"
-start_mux_master
+# Pause only this master's transport. Mux control requests remain serviceable
+# while the server's reply to the first forwarding request is held back.
+proxy=$SSH_REGRESS_TMP/forward-proxy
+masterlog=$SSH_REGRESS_TMP/forward-master.log
+cat >"$proxy" <<EOF
+echo \$\$ >"$proxy.pid"
+exec "$NC" 127.0.0.1 $PORT
+EOF
+start_mux_master -vvv -E "$masterlog" -o "ProxyCommand=sh \"$proxy\""
+proxy_pid=$(cat "$proxy.pid") || fatal "missing proxy pid"
+kill -STOP "$proxy_pid" || fatal "could not pause forward confirmation"
+# Bound a failing run even if a control request unexpectedly waits for the reply.
+(sleep 15; kill -CONT "$proxy_pid" 2>/dev/null) &
+watchdog=$!
+fwd=127.0.0.1:0:localhost:$PORT
+${SSH} -F "$OBJ/ssh_config" -S "$CTL" -Oforward -R "$fwd" otherhost \
+    >"$COPY" 2>>"$TEST_REGRESS_LOGFILE" &
+request=$!
+for i in 1 2 3 4 5; do
+	grep 'request remote forward 127.0.0.1:0' "$masterlog" >/dev/null && break
+	sleep 1
+done
+grep 'request remote forward 127.0.0.1:0' "$masterlog" >/dev/null ||
+    fatal "master did not receive the first remote forward"
+for op in forward cancel; do
+	${SSH} -E "$proxy.$op.log" -F "$OBJ/ssh_config" -S "$CTL" \
+	    -O"$op" -R "$fwd" otherhost >"$proxy.result" \
+	    && fail "$op succeeded before confirmation"
+	grep 'request pending' "$proxy.$op.log" >/dev/null || fail "$op missed pending forward"
+done
+kill -CONT "$proxy_pid"
+kill "$watchdog" 2>/dev/null
+wait "$watchdog" 2>/dev/null
+wait "$request" || fail "original remote forward failed"
+allocated=$(cat "$COPY")
+case "$allocated" in ''|0|*[!0-9]*) fail "invalid allocated port: $allocated";; esac
+again=$(${SSH} -F "$OBJ/ssh_config" -S "$CTL" -Oforward -R "$fwd" otherhost) \
+    || fail "confirmed forward could not be reused"
+test "$again" = "$allocated" || fail "confirmed port changed"
+${SSH} -F "$OBJ/ssh_config" -S "$CTL" -Ocancel -R "$fwd" otherhost \
+    || fail "confirmed forward could not be cancelled"
 
 verbose "test $tid: cmd conninfo algos"
 conninfo=`${SSH} -F $OBJ/ssh_config -S $CTL -Oconninfo otherhost` \
@@ -236,18 +302,34 @@ if [ "$compression" = "yes" ]; then
 	fi
 fi
 
-# start a long-running command then immediately request a stop
-${SSH} -F $OBJ/ssh_config -S $CTL otherhost "sleep 10; exit 0" \
-     >>$TEST_REGRESS_LOGFILE 2>&1 &
+# Wait for a passenger on this master before stopping its listener.
+ready=$SSH_REGRESS_TMP/passenger-ready
+${SSH} -F "$OBJ/ssh_config" -S "$CTL" -oProxyCommand=false otherhost \
+    "echo ready; sleep 3" >"$ready" 2>>"$TEST_REGRESS_LOGFILE" &
 SLEEP_PID=$!
+for i in 1 2 3 4 5; do
+	grep -q '^ready$' "$ready" && break
+	sleep 1
+done
+grep -q '^ready$' "$ready" || fail "passenger did not start on the master"
 ${SSH} -F$OBJ/ssh_config -S$CTL -Ostop otherhost >>$TEST_REGRESS_LOGFILE 2>&1 \
     || fail "send stop command failed"
 
 # wait until both long-running command and master have exited.
-wait $SLEEP_PID
-[ $! != 0 ] || fail "waiting for concurrent command"
-wait $SSH_PID
-[ $! != 0 ] || fail "waiting for master stop"
+wait "$SLEEP_PID" || fail "waiting for concurrent command"
+# A foreground -N master has no remote session exit status (-1 / 255).
+wait "$SSH_PID" || test "$?" -eq 255 || fail "waiting for master stop"
 kill -0 $SSH_PID >/dev/null 2>&1 && fatal "stop command failed"
 SSH_PID="" # Already gone, so don't kill in cleanup
+
+trace "a refused mux session must not start a second login"
+start_mux_master -o "ProxyCommand=$SSHD -i -f $OBJ/sshd_proxy -oMaxSessions=0"
+log=$SSH_REGRESS_TMP/refused-session.log
+$SSH -vv -E "$log" -n -F "$OBJ/ssh_config" -S "$CTL" -oProxyCommand=false \
+    otherhost true && fail "master unexpectedly accepted session"
+grep 'session request failed' "$log" >/dev/null || fail "expected mux refusal"
+grep 'Executing proxy command' "$log" >/dev/null && fail "refused session retried"
+$SSH -F "$OBJ/ssh_config" -S "$CTL" -Oexit otherhost || fail "master exit failed"
+wait "$SSH_PID" || test "$?" -eq 255 || fail "waiting for refusing master"
+SSH_PID=""
 

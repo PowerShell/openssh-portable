@@ -2583,6 +2583,12 @@ channel_post_mux_client_read(struct ssh *ssh, Channel *c)
 	}
 	if (read_mux(ssh, c, need + 4) < need + 4) /* read body */
 		return;
+#ifdef WINDOWS
+	if (w32_mux_check_writer(c->sock) == -1) {
+		chan_mark_dead(ssh, c);
+		return;
+	}
+#endif
 	if (c->mux_rcb(ssh, c) != 0) {
 		debug("channel %d: mux_rcb failed", c->self);
 		chan_mark_dead(ssh, c);
@@ -2961,6 +2967,21 @@ channel_prepare_poll(struct ssh *ssh, struct pollfd **pfdp, u_int *npfd_allocp,
 	oalloc = sc->channels_alloc;
 
 	channel_handler(ssh, CHAN_PRE, timeout);
+
+#ifdef WINDOWS
+	/* A later session's cleanup may have started an earlier mux channel's
+	 * output drain. Named pipes have no shutdown() wakeup, so finish an
+	 * empty drain before polling or a stdio-forward passenger can hang. */
+	for (i = 0; i < sc->channels_alloc; i++) {
+		Channel *c = sc->channels[i];
+		if (c != NULL && c->type == SSH_CHANNEL_MUX_CLIENT &&
+		    c->ostate == CHAN_OUTPUT_WAIT_DRAIN &&
+		    sshbuf_len(c->output) == 0) {
+			channel_pre_mux_client(ssh, c);
+			channel_garbage_collect(ssh, c);
+		}
+	}
+#endif
 
 	if (oalloc != sc->channels_alloc) {
 		/* shouldn't happen */
@@ -4732,6 +4753,19 @@ channel_update_permission(struct ssh *ssh, int idx, int newport)
 	}
 }
 
+/* Undo both records created for a refused remote listener. Keep the array
+ * slot stable for confirmations of other outstanding forwarding requests. */
+void
+channel_remove_failed_remote_forward(struct ssh *ssh, struct Forward *fwd)
+{
+	channel_update_permission(ssh, fwd->handle, -1);
+	free(fwd->listen_host);
+	free(fwd->listen_path);
+	free(fwd->connect_host);
+	free(fwd->connect_path);
+	memset(fwd, 0, sizeof(*fwd));
+}
+
 /* Try to start non-blocking connect to next host in cctx list */
 static int
 connect_next(struct ssh *ssh, struct channel_connect *cctx)
@@ -5058,6 +5092,15 @@ channel_send_window_changes(struct ssh *ssh)
 		if (sc->channels[i] == NULL || !sc->channels[i]->client_tty ||
 		    sc->channels[i]->type != SSH_CHANNEL_OPEN)
 			continue;
+#ifdef WINDOWS
+		/*
+		 * mux-owned sessions are resized via MUX_C_WINSIZE from the
+		 * mux client; w32_ioctl() would report this process's own
+		 * console size for their relay-pipe rfds, which is wrong.
+		 */
+		if (sc->channels[i]->ctl_chan != -1)
+			continue;
+#endif
 		if (ioctl(sc->channels[i]->rfd, TIOCGWINSZ, &ws) == -1)
 			continue;
 		channel_request_start(ssh, i, "window-change", 0);

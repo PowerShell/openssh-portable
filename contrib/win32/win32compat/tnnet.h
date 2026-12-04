@@ -35,6 +35,6 @@
  
 #ifndef __TNNET_H
 #define __TNNET_H
-void processBuffer(HANDLE handle, char *buf, DWORD len);
+DWORD processBuffer(HANDLE handle, char *buf, DWORD len, DWORD *written);
 
 #endif

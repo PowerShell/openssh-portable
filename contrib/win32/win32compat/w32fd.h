@@ -62,7 +62,8 @@ enum w32_io_sock_state {
 	SOCK_INITIALIZED = 0,
 	SOCK_LISTENING = 1,	/*listen called on socket*/
 	SOCK_CONNECTING = 2,	/*connect called on socket, connect is in progress*/
-	SOCK_READY = 3		/*recv and send can be done*/
+	SOCK_READY = 3,		/*recv and send can be done*/
+	SOCK_BOUND = 4		/*bind called on AF_UNIX (named pipe) socket*/
 };
 
 /*
@@ -92,6 +93,15 @@ struct w32_io {
 	/*index at which this object is stored in fd_table*/
 	int table_index;
 	enum w32_io_type type;		/*hanldle type*/
+	HANDLE mux_peer;		/* pinned until this endpoint closes */
+	DWORD mux_timeout_ms;		/* nonzero only for mux endpoints */
+	BOOL mux_pipe_stdio;		/* pipe imported for a passenger */
+	BOOL stdio_disk;		/* overlapped redirected file with a shared cursor */
+	size_t mux_write_unreported;	/* bytes queued by w32_mux_write */
+	struct w32_io *next_abandoned;	/* main-thread cancellation list */
+	LONG closing;			/* synchronous reader cancellation */
+	char utf8_tail[3];		/* incomplete cooked console output */
+	DWORD utf8_tail_len;
 	DWORD fd_flags;			/*fd flags from POSIX*/
 	DWORD fd_status_flags;		/*fd status flags from POSIX*/
 
@@ -126,6 +136,7 @@ struct w32_io {
 extern HANDLE main_thread;
 
 BOOL w32_io_is_blocking(struct w32_io*);
+DWORD console_flush_utf8(struct w32_io *);
 BOOL w32_io_is_io_available(struct w32_io* pio, BOOL rd);
 int wait_for_any_event(HANDLE* events, int num_events, DWORD milli_seconds);
 int w32_same_file(int fd1, int fd2);
@@ -154,8 +165,13 @@ int socketio_close(struct w32_io* pio);
 BOOL fileio_is_io_available(struct w32_io* pio, BOOL rd);
 void fileio_on_select(struct w32_io* pio, BOOL rd);
 int fileio_close(struct w32_io* pio);
-int fileio_pipe(struct w32_io* pio[2], int);
+enum w32_pipe_kind { PIPE_ORDINARY, PIPE_MUX_RELAY, PIPE_PROXY_STDERR };
+int fileio_pipe(struct w32_io* pio[2], int, enum w32_pipe_kind);
 struct w32_io* fileio_afunix_socket();
+int fileio_afunix_bind(struct w32_io* pio, const char* sun_path);
+int fileio_afunix_listen(struct w32_io* pio, int backlog);
+BOOL fileio_afunix_listener_ready(struct w32_io* pio);
+struct w32_io* fileio_afunix_accept(struct w32_io* pio);
 int fileio_connect(struct w32_io*, char*);
 struct w32_io* fileio_open(const char *pathname, int flags, mode_t mode);
 int fileio_read(struct w32_io* pio, void *dst, size_t max);

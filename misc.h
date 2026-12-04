@@ -36,10 +36,16 @@ struct Forward {
 	int	  connect_port;		/* Port to connect on connect_host. */
 	char	 *connect_path;		/* Path to connect domain socket. */
 	int	  allocated_port;	/* Dynamically allocated listen port */
+	int	  awaiting_reply;	/* Remote listener requested, not confirmed */
 	int	  handle;		/* Handle for dynamic listen ports */
 };
 
 int forward_equals(const struct Forward *, const struct Forward *);
+/* Type codes for MUX_C_OPEN_FWD and MUX_C_CLOSE_FWD. */
+#define MUX_FWD_LOCAL   1
+#define MUX_FWD_REMOTE  2
+#define MUX_FWD_DYNAMIC 3
+char *mux_format_forward(u_int, const struct Forward *, int);
 int permitopen_port(const char *p);
 
 int daemonized(void);
@@ -104,6 +110,7 @@ time_t	 monotime(void);
 double	 monotime_double(void);
 void	 lowercase(char *s);
 int	 unix_listener(const char *, int, int);
+int	 unix_unlink(const char *);
 int	 valid_domain(char *, int, const char **);
 int	 valid_env_name(const char *);
 const char *atoi_err(const char *, int *);

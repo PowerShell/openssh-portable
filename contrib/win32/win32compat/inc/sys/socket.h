@@ -20,6 +20,22 @@
 #define EPFNOSUPPORT	        WSAEPFNOSUPPORT
 
 /*network i/o*/
+int w32_mux_pipe(int *);
+int w32_start_proxy_stderr(void);
+int w32_stdio_is_overlapped(int);
+int w32_write_stdio(int, void *, size_t);
+int w32_local_command(const char *);
+void w32_finish_proxy_stderr(int);
+int w32_mux_is_console(int);
+int w32_mux_needs_relay(int);
+int w32_mux_flush_console(int);
+int w32_mux_write(int, const void *, size_t);
+int w32_mux_socket(int);
+int w32_mux_listener(const char *);
+int w32_mux_authenticate(int, intptr_t);
+int w32_mux_check_writer(int);
+int w32_mux_recv_fd(int, int);
+int w32_mux_same_peer(int, int);
 int w32_socket(int domain, int type, int protocol);
 #define socket(a,b,c)		w32_socket((a), (b), (c))
 

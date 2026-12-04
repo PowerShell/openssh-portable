@@ -356,6 +356,13 @@ do_log(LogLevel level, int force, const char *suffix, const char *fmt,
 	int saved_errno = errno;
 	log_handler_fn *tmp_handler;
 	const char *progname = argv0 != NULL ? argv0 : __progname;
+#ifdef WINDOWS
+	static __declspec(thread) int writing_stderr;
+
+	/* A Win32 compatibility write may itself log an I/O error. */
+	if (writing_stderr)
+		return;
+#endif
 
 	if (!force && level > log_level)
 		return;
@@ -418,7 +425,13 @@ do_log(LogLevel level, int force, const char *suffix, const char *fmt,
 		    (log_on_stderr > 1) ? progname : "",
 		    (log_on_stderr > 1) ? ": " : "",
 		    (int)sizeof msgbuf - 3, fmtbuf);
+#ifdef WINDOWS
+		writing_stderr = 1;
+#endif
 		(void)write(log_stderr_fd, msgbuf, strlen(msgbuf));
+#ifdef WINDOWS
+		writing_stderr = 0;
+#endif
 	} else {
 #if defined(HAVE_OPENLOG_R) && defined(SYSLOG_DATA_INIT)
 		openlog_r(progname, LOG_PID, log_facility, &sdata);

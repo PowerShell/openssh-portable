@@ -74,6 +74,17 @@ int file_in_chroot_jail(HANDLE);
 int file_in_chroot_jail_helper(wchar_t*);
 PSID lookup_sid(const wchar_t* name_utf16, PSID psid, DWORD * psid_len);
 PSID get_sid(const char*);
+BOOL w32_handle_is_console(HANDLE);
+struct w32_mux_token_policy {
+	DWORD session_id, ui_access;
+	TOKEN_ELEVATION elevation;
+	TOKEN_MANDATORY_POLICY mandatory;
+};
+BOOL w32_mux_read_token_policy(HANDLE, struct w32_mux_token_policy *);
+BOOL w32_mux_token_has_policy(HANDLE, const struct w32_mux_token_policy *);
+BOOL w32_mux_user_access(HANDLE, PSID);
+BOOL w32_mux_token_matches(HANDLE, HANDLE);
+int w32_mux_authenticate(int fd, intptr_t expected_process);
 int am_system();
 int is_conpty_supported();
 int exec_command_with_pty(int * pid, char* cmd, int in, int out, int err, unsigned int col, unsigned int row, int ttyfd);

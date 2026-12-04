@@ -52,8 +52,8 @@ BOOL isFirstPacket = TRUE;
  * type. We're not using termcap so we're only supporting the ANSI (vt100) sequences that
  * are hardcoded in the server and will be transformed to Windows Console commands.
  */
-void
-processBuffer(HANDLE handle, char *buf, DWORD len)
+DWORD
+processBuffer(HANDLE handle, char *buf, DWORD len, DWORD *written)
 {
 	const char *applicationModeSeq = "\x1b[?1h";
 	const DWORD applicationModeSeqLen = (DWORD)strlen(applicationModeSeq);
@@ -63,8 +63,11 @@ processBuffer(HANDLE handle, char *buf, DWORD len)
 	const char *appModePtr = NULL;
 	const char *normalModePtr = NULL;
 
+	DWORD error = ERROR_SUCCESS;
+
+	*written = 0;
 	if (len == 0)
-		return;
+		return ERROR_SUCCESS;
 
 	if(isFirstPacket) {
 		isFirstPacket = FALSE;
@@ -97,10 +100,11 @@ processBuffer(HANDLE handle, char *buf, DWORD len)
 		ConRestoreViewRect_NoPtyHack();
 
 	/* Console has the capability to parse so pass the raw buffer to console directly */
-	WriteFile(handle, buf, len, 0, 0);
+	if (!WriteFile(handle, buf, len, written, NULL))
+		error = GetLastError();
 
 	if (track_view_port_no_pty_hack)
 		ConSaveViewRect_NoPtyHack();
 
-	return;
+	return error;
 }

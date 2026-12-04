@@ -76,9 +76,9 @@ ReadThread(_In_ LPVOID lpParameter)
 
 	debug5("TermRead thread, io:%p", pio);
 	memset(&pio->sync_read_status, 0, sizeof(pio->sync_read_status));
-	if (FILETYPE(pio) == FILE_TYPE_CHAR) {
+	if (w32_handle_is_console(WINHANDLE(pio))) {
 		if (in_raw_mode) {
-			while (nBytesReturned == 0) {
+			while (nBytesReturned == 0 && !InterlockedCompareExchange(&pio->closing, 0, 0)) {
 				nBytesReturned = ReadConsoleForTermEmul(WINHANDLE(pio),
 					pio->read_details.buf, pio->read_details.buf_size);
 			}
@@ -88,7 +88,6 @@ ReadThread(_In_ LPVOID lpParameter)
 				isFirstTime = false;
 
 				DWORD dwAttributes;
-				/* open(dev/null) is showing up as FILE_TYPE_CHAR but is not a valid console handle */
 				if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &dwAttributes)) {
 					dwAttributes |= (ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT);
 					if (!SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), dwAttributes))
@@ -188,6 +187,84 @@ WriteAPCProc(_In_ ULONG_PTR dwParam)
 }
 
 
+/* Leave a trailing UTF-8 prefix for the next write on this descriptor.
+ * Invalid input elsewhere is handled by MultiByteToWideChar. */
+static DWORD
+utf8_tail_length(const BYTE *buf, DWORD bytes)
+{
+	DWORD i = bytes, width;
+	BYTE lead;
+
+	while (i && bytes - i < 3 && (buf[i - 1] & 0xc0) == 0x80)
+		i--;
+	if (!i)
+		return 0;
+	lead = buf[--i];
+	if (lead < 0xc2 || lead > 0xf4)
+		return 0;
+	if (bytes - i > 1 && ((lead == 0xe0 && buf[i + 1] < 0xa0) ||
+	    (lead == 0xed && buf[i + 1] >= 0xa0) ||
+	    (lead == 0xf0 && buf[i + 1] < 0x90) ||
+	    (lead == 0xf4 && buf[i + 1] >= 0x90)))
+		return 0; /* already invalid, regardless of the next byte */
+	width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+	return bytes - i < width ? bytes - i : 0;
+}
+
+DWORD
+console_flush_utf8(struct w32_io *pio)
+{
+	DWORD written;
+
+	if (!pio->utf8_tail_len)
+		return ERROR_SUCCESS;
+	if (!WriteConsoleW(pio->handle, L"\xfffd", 1, &written, NULL) || written != 1)
+		return ERROR_WRITE_FAULT;
+	pio->utf8_tail_len = 0;
+	return ERROR_SUCCESS;
+}
+
+/* Return the complete prefix in buf and save the rest for the next call.
+ * The caller reserves three extra bytes for the previous prefix. */
+DWORD
+console_utf8_chunk(char *buf, DWORD bytes, char tail[3], DWORD *tail_len)
+{
+	if (*tail_len) {
+		memmove(buf + *tail_len, buf, bytes);
+		memcpy(buf, tail, *tail_len);
+		bytes += *tail_len;
+	}
+	*tail_len = utf8_tail_length((const BYTE *)buf, bytes);
+	bytes -= *tail_len;
+	memcpy(tail, buf + bytes, *tail_len);
+	return bytes;
+}
+
+static DWORD
+write_console_utf8(struct w32_io *pio, char *buf, DWORD bytes)
+{
+	wchar_t *text;
+	DWORD n, off = 0, error = ERROR_SUCCESS;
+	int chars;
+
+	bytes = console_utf8_chunk(buf, bytes, pio->utf8_tail, &pio->utf8_tail_len);
+	if (bytes == 0)
+		return ERROR_SUCCESS;
+	if ((text = malloc(bytes * sizeof(*text))) == NULL)
+		return ERROR_NOT_ENOUGH_MEMORY;
+	if ((chars = MultiByteToWideChar(CP_UTF8, 0, buf, bytes, text, bytes)) == 0)
+		error = GetLastError();
+	while (off < (DWORD)chars) {
+		if (!WriteConsoleW(pio->handle, text + off, chars - off, &n, NULL) || !n) {
+			error = ERROR_WRITE_FAULT;
+			break;
+		}
+		off += n;
+	}
+	free(text);
+	return error;
+}
+
 /* Write worker thread */
 static unsigned __stdcall
 WriteThread(_In_ LPVOID lpParameter)
@@ -195,20 +272,18 @@ WriteThread(_In_ LPVOID lpParameter)
 	struct w32_io* pio = (struct w32_io*)lpParameter;
 	debug5("WriteThread thread, io:%p", pio);
 
-	if (FILETYPE(pio) == FILE_TYPE_CHAR) {
+	if (w32_handle_is_console(WINHANDLE(pio))) {
 		pio->write_details.buf[pio->sync_write_status.to_transfer] = '\0';
 		if (0 == in_raw_mode) {
-			wchar_t* t = utf8_to_utf16(pio->write_details.buf);
-			if (t != NULL)
-			{
-				WriteConsoleW(WINHANDLE(pio), t, (DWORD)wcslen(t), 0, 0);
-				free(t);
-			}
-		} else {
-			processBuffer(WINHANDLE(pio), pio->write_details.buf, pio->sync_write_status.to_transfer);
-			/* TODO - respbuf is not null in some cases, this needs to be returned back via read stream */
+			pio->sync_write_status.error = write_console_utf8(pio,
+			    pio->write_details.buf, pio->sync_write_status.to_transfer);
+			if (!pio->sync_write_status.error)
+				pio->sync_write_status.transferred = pio->sync_write_status.to_transfer;
+		} else if ((pio->sync_write_status.error = console_flush_utf8(pio)) == 0) {
+			pio->sync_write_status.error = processBuffer(WINHANDLE(pio),
+			    pio->write_details.buf, pio->sync_write_status.to_transfer,
+			    &pio->sync_write_status.transferred);
 		}
-		pio->sync_write_status.transferred = pio->sync_write_status.to_transfer;
 	} else {
 		if (!WriteFile(WINHANDLE(pio), pio->write_details.buf, pio->sync_write_status.to_transfer,
 		    &(pio->sync_write_status.transferred), NULL)) {
@@ -249,9 +324,9 @@ syncio_initiate_write(struct w32_io* pio, DWORD num_bytes)
 }
 
 static VOID CALLBACK
-InterruptThread(_In_ ULONG_PTR dwParam)
+WakeConsoleReader(_In_ ULONG_PTR dwParam)
 {
-	_endthreadex(0);
+	(void)dwParam; /* wake DataAvailable() */
 }
 
 /* close */
@@ -268,43 +343,42 @@ syncio_close(struct w32_io* pio)
 	* consequence that should otherwise have very little impact on practical
 	* scenarios.
 	*/
-	if (pio->write_details.pending) {
+	if (pio->write_overlapped.hEvent != NULL) {
 		WaitForSingleObject(pio->write_overlapped.hEvent, INFINITE);
 
-		/* drain queued APCs */
+		/* The completion APC normally closes the worker handle. */
 		SleepEx(0, TRUE);
+		if (pio->write_overlapped.hEvent != NULL)
+			CloseHandle(pio->write_overlapped.hEvent);
 	}
 
-	CancelIoEx(WINHANDLE(pio), NULL);
-
-	/* If io is pending, let worker threads exit. */
-	if (pio->read_details.pending) {
-		/*
-		Terminate the read thread at the below situations:
-		1. For console - the read thread is blocked by the while loop on raw mode
-		2. Function ReadFile on Win7 machine dees not return when no content to read in non-interactive mode.
-		*/
-		if (FILETYPE(pio) == FILE_TYPE_CHAR && (IsWin7OrLess() || in_raw_mode)) {
-			QueueUserAPC(InterruptThread, pio->read_overlapped.hEvent, (ULONG_PTR)NULL);
-			CancelSynchronousIo(pio->read_overlapped.hEvent);
-		}
-
-		// give the read thread some time to wind down, but don't block syncio_close
-		if (WAIT_TIMEOUT == WaitForSingleObject(pio->read_overlapped.hEvent, 1000)) {
-			debug4("read_overlapped thread timed out");
-		}
+	DWORD flush_error = console_flush_utf8(pio);
+	/* A worker may not yet have entered ReadFile when close starts. Retry
+	 * cancellation until it exits, then dispatch its completion APC. */
+	if (pio->read_overlapped.hEvent != NULL) {
+		HANDLE worker = pio->read_overlapped.hEvent;
+		InterlockedExchange(&pio->closing, 1);
+		do {
+			if (FILETYPE(pio) == FILE_TYPE_CHAR)
+				QueueUserAPC(WakeConsoleReader, worker, 0);
+			CancelSynchronousIo(worker);
+		} while (WaitForSingleObject(worker, 50) == WAIT_TIMEOUT);
+		SleepEx(0, TRUE);
+		if (pio->read_overlapped.hEvent != NULL)
+			CloseHandle(pio->read_overlapped.hEvent);
 	}
-
-	/* drain queued APCs */
-	SleepEx(0, TRUE);
 
 	/* TODO - fix this, closing Console handles is interfering with TTY/PTY rendering */
-	if (FILETYPE(pio) != FILE_TYPE_CHAR)
+	if (!w32_handle_is_console(WINHANDLE(pio)))
 		CloseHandle(WINHANDLE(pio));
 	if (pio->read_details.buf)
 		free(pio->read_details.buf);
 	if (pio->write_details.buf)
 		free(pio->write_details.buf);
 	free(pio);
+	if (flush_error) {
+		errno = errno_from_Win32Error(flush_error);
+		return -1;
+	}
 	return 0;
 }

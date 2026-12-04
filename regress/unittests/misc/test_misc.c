@@ -462,6 +462,26 @@ test_skip_space(void)
 void
 test_misc(void)
 {
+	struct Forward fwd = { 0 };
+	char *desc;
+
+	TEST_START("mux forwarding descriptions");
+	ASSERT_PTR_EQ(mux_format_forward(0, &fwd, 0), NULL);
+	ASSERT_PTR_EQ(mux_format_forward(MUX_FWD_DYNAMIC + 1, &fwd, 0), NULL);
+	fwd.listen_port = 81;
+	fwd.connect_host = "host";
+	fwd.connect_port = 82;
+	desc = mux_format_forward(MUX_FWD_LOCAL, &fwd, 1);
+	ASSERT_STRING_EQ(desc, "local forward *:81 -> host:82");
+	free(desc);
+	desc = mux_format_forward(MUX_FWD_REMOTE, &fwd, 1);
+	ASSERT_STRING_EQ(desc, "remote forward LOCALHOST:81 -> host:82");
+	free(desc);
+	desc = mux_format_forward(MUX_FWD_DYNAMIC, &fwd, 0);
+	ASSERT_STRING_EQ(desc, "dynamic forward LOCALHOST:81 -> *");
+	free(desc);
+	TEST_DONE();
+
 	test_chop();
 	test_rtrim();
 	test_strprefix();

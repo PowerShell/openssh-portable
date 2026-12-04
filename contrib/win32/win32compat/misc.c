@@ -55,6 +55,7 @@
 #include "inc\sys\types.h"
 #include "inc\sys\ioctl.h"
 #include "inc\fcntl.h"
+#include "inc\pwd.h"
 #include "inc\utf.h"
 #include "debug.h"
 #include "w32fd.h"
@@ -477,6 +478,431 @@ int
 daemon(int nochdir, int noclose)
 {
 	FreeConsole();
+	return 0;
+}
+
+/*
+ * ssh ControlPersist support (Windows). Windows has no fork(), so a
+ * persistent mux master cannot be produced by backgrounding an
+ * already-authenticated connection the way POSIX does. Instead the
+ * foreground process spawns a fresh ssh process to act as the master; that
+ * process authenticates itself (sharing this console so it can prompt) and
+ * then detaches. These helpers implement the spawn / liveness / detach
+ * primitives; the policy lives in ssh.c.
+ */
+
+/* Child-only marker naming the inherited ready event and argument section. */
+#define W32_CONTROLPERSIST_ENV "SSH_CONTROLPERSIST_MASTER"
+/* The port targets older SDK APIs; this optional attribute needs Windows 10. */
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+#define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
+static int controlpersist_master = -1;
+static HANDLE controlpersist_ready_event;
+
+/* Insert/replace a VAR=value entry, preserving Windows' sorted environment. */
+static wchar_t *
+env_block_set(const wchar_t *entry)
+{
+	wchar_t *parent, *block = NULL, *p, *out;
+	size_t plen, elen, keylen, len;
+	int inserted = 0;
+
+	if ((parent = GetEnvironmentStringsW()) == NULL)
+		return NULL;
+	for (p = parent; *p != L'\0'; p += wcslen(p) + 1)
+		;
+	plen = p - parent;
+	elen = wcslen(entry) + 1;
+	keylen = wcscspn(entry, L"=") + 1;
+	if ((block = malloc((plen + elen + 1) * sizeof(wchar_t))) != NULL) {
+		out = block;
+		for (p = parent; *p; p += len) {
+			len = wcslen(p) + 1;
+			if (!inserted && _wcsicmp(entry, p) < 0) {
+				memcpy(out, entry, elen * sizeof(wchar_t));
+				out += elen;
+				inserted = 1;
+			}
+			if (_wcsnicmp(p, entry, keylen) != 0) {
+				memcpy(out, p, len * sizeof(wchar_t));
+				out += len;
+			}
+		}
+		if (!inserted) {
+			memcpy(out, entry, elen * sizeof(wchar_t));
+			out += elen;
+		}
+		*out = L'\0';
+	}
+	FreeEnvironmentStringsW(parent);
+	return block;
+}
+
+/* Keep passenger arguments available for Match command without putting them
+ * on the long-lived process command line. This unnamed section is inherited
+ * explicitly; the child consumes it before executing any config helpers. */
+#define MASTER_ARGS_MAX (256 * 1024)
+
+static HANDLE
+master_args_section(const char *target, char *const args[], DWORD *size)
+{
+	size_t len, total = strlen(target) + 1;
+	HANDLE mapping, readonly = NULL;
+	char *view, *p;
+
+	if (total > MASTER_ARGS_MAX)
+		return NULL;
+	for (int i = 0; args[i]; i++) {
+		len = strlen(args[i]) + 1;
+		if (len > MASTER_ARGS_MAX - total)
+			return NULL;
+		total += len;
+	}
+	*size = (DWORD)total;
+	if ((mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL,
+	    PAGE_READWRITE, 0, *size, NULL)) == NULL)
+		return NULL;
+	if ((view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, *size)) == NULL) {
+		CloseHandle(mapping);
+		return NULL;
+	}
+	len = strlen(target) + 1;
+	memcpy(view, target, len);
+	p = view + len;
+	for (int i = 0; args[i]; i++) {
+		len = strlen(args[i]) + 1;
+		memcpy(p, args[i], len);
+		p += len;
+	}
+	UnmapViewOfFile(view);
+	if (!DuplicateHandle(GetCurrentProcess(), mapping, GetCurrentProcess(),
+	    &readonly, FILE_MAP_READ, TRUE, 0))
+		readonly = NULL;
+	CloseHandle(mapping);
+	return readonly;
+}
+
+/*
+ * Spawn a detached background ssh process (this same executable) with the
+ * given arguments to act as a persistent mux master. The child shares this
+ * process's console so it can prompt for authentication, and is deliberately
+ * NOT registered as a tracked child. A kill-on-close job owns it until
+ * readiness is acknowledged; abandoning startup cannot leave an orphan.
+ * The handle list contains the event, argument section and startup stdio.
+ */
+intptr_t
+w32_spawn_control_master(const char *target, char *const args[], int command_stdout,
+    intptr_t *ready_event, intptr_t *startup_job)
+{
+	wchar_t exe_w[32768], env_entry[96];
+	DWORD arg_size;
+	wchar_t *cmdline_w = NULL, *env = NULL;
+	HANDLE event = NULL, job = NULL, inherited[5] = { NULL };
+	STARTUPINFOEXW si;
+	PROCESS_INFORMATION pi;
+	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+	SIZE_T attr_size = 0;
+	DWORD len;
+	int i, attr_initialized = 0;
+	intptr_t ret = -1;
+
+	*ready_event = -1;
+	*startup_job = -1;
+	memset(&si, 0, sizeof(si));
+	memset(&pi, 0, sizeof(pi));
+
+	len = GetModuleFileNameW(NULL, exe_w, _countof(exe_w));
+	if (len == 0 || len >= _countof(exe_w)) {
+		error("%s: GetModuleFileName failed: %d", __func__, GetLastError());
+		return -1;
+	}
+	/* An explicit application name and quoted argv[0], with no other args. */
+	if ((cmdline_w = calloc(len + 3, sizeof(*cmdline_w))) == NULL)
+		goto done;
+	swprintf_s(cmdline_w, len + 3, L"\"%ls\"", exe_w);
+	if ((inherited[4] = master_args_section(target, args, &arg_size)) == NULL)
+		goto done;
+
+	if ((event = CreateEventW(&sa, TRUE, FALSE, NULL)) == NULL) {
+		error("%s: CreateEvent failed: %d", __func__, GetLastError());
+		goto done;
+	}
+
+	/* the child reads this marker to learn it is the persistent master
+	 * and which event to signal when its control socket is up */
+	swprintf_s(env_entry, _countof(env_entry),
+	    L"" W32_CONTROLPERSIST_ENV L"=%llu,%llu,%lu",
+	    (unsigned long long)(uintptr_t)event,
+	    (unsigned long long)(uintptr_t)inherited[4], arg_size);
+	if ((env = env_block_set(env_entry)) == NULL) {
+		errno = ENOMEM;
+		goto done;
+	}
+
+	/* Explicit stdio prevents implicit duplication of redirected stdout.
+	 * Prompt echo uses a fresh console output handle. Retain stderr only
+	 * during authentication; ssh_session2 closes it before signaling ready. */
+	inherited[0] = event;
+	inherited[1] = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ |
+	    FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	if (!command_stdout ||
+	    !DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_OUTPUT_HANDLE),
+	    GetCurrentProcess(), &inherited[2], 0, TRUE, DUPLICATE_SAME_ACCESS))
+		inherited[2] = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE,
+		    FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	if (inherited[2] == INVALID_HANDLE_VALUE)
+		inherited[2] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ |
+		    FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE),
+	    GetCurrentProcess(), &inherited[3], 0, TRUE, DUPLICATE_SAME_ACCESS))
+		inherited[3] = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ |
+		    FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+	for (i = 1; i <= 4; i++)
+		if (inherited[i] == NULL || inherited[i] == INVALID_HANDLE_VALUE)
+			goto done;
+	si.StartupInfo.cb = sizeof(si);
+	si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+	si.StartupInfo.hStdInput = inherited[1];
+	si.StartupInfo.hStdOutput = inherited[2];
+	si.StartupInfo.hStdError = inherited[3];
+	InitializeProcThreadAttributeList(NULL, 2, 0, &attr_size);
+	if ((si.lpAttributeList = malloc(attr_size)) == NULL)
+		goto done;
+	if (!InitializeProcThreadAttributeList(si.lpAttributeList, 2, 0, &attr_size))
+		goto done;
+	attr_initialized = 1;
+	if (!UpdateProcThreadAttribute(si.lpAttributeList, 0,
+	    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+	    sizeof(inherited), NULL, NULL))
+		goto done;
+	memset(&limits, 0, sizeof(limits));
+	limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+	if ((job = CreateJobObjectW(NULL, NULL)) == NULL ||
+	    !SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+	    &limits, sizeof(limits)))
+		goto done;
+	if (!UpdateProcThreadAttribute(si.lpAttributeList, 0,
+	    PROC_THREAD_ATTRIBUTE_JOB_LIST, &job, sizeof(job), NULL, NULL))
+		goto done;
+
+	/*
+	 * No CREATE_NEW_CONSOLE/DETACHED_PROCESS: the child shares our console
+	 * so it can prompt for authentication. It calls FreeConsole() once its
+	 * control socket is up. Assign the job atomically at creation, so even
+	 * parent termination during CreateProcess cannot strand an unowned child.
+	 */
+	if (!CreateProcessW(exe_w, cmdline_w, NULL, NULL, TRUE,
+	    CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+	    env, NULL, &si.StartupInfo, &pi)) {
+		error("%s: CreateProcess failed: %d", __func__, GetLastError());
+		goto done;
+	}
+	*ready_event = (intptr_t)event;
+	*startup_job = (intptr_t)job;
+	ret = (intptr_t)pi.hProcess;
+
+done:
+	if (ret == -1) {
+		if (pi.hProcess) {
+			TerminateProcess(pi.hProcess, 255);
+			WaitForSingleObject(pi.hProcess, INFINITE);
+			CloseHandle(pi.hProcess);
+		}
+		if (job)
+			CloseHandle(job);
+		if (event)
+			CloseHandle(event);
+	}
+	if (pi.hThread)
+		CloseHandle(pi.hThread);
+	for (i = 1; i < _countof(inherited); i++)
+		if (inherited[i] && inherited[i] != INVALID_HANDLE_VALUE)
+			CloseHandle(inherited[i]);
+	if (attr_initialized)
+		DeleteProcThreadAttributeList(si.lpAttributeList);
+	free(si.lpAttributeList);
+	free(env);
+	free(cmdline_w);
+	return ret;
+}
+
+/*
+ * Wait for the spawned master to become ready or fail. Returns 1 when the
+ * ready event was signaled, 2 for a listener collision, 0 for another child
+ * exit, and -1 for a timeout or wait error.
+ */
+int
+w32_wait_controlpersist_ready(intptr_t proc, intptr_t ready_event,
+    int timeout_ms)
+{
+	HANDLE handles[2] = { (HANDLE)ready_event, (HANDLE)proc };
+	ULONGLONG deadline = GetTickCount64() + timeout_ms, now;
+
+	for (;;) {
+		switch (WaitForMultipleObjects(2, handles, FALSE, 0)) {
+		case WAIT_OBJECT_0:
+			return 1;
+		case WAIT_OBJECT_0 + 1: {
+			DWORD code;
+			return GetExitCodeProcess(handles[1], &code) && code == 254 ? 2 : 0;
+		}
+		case WAIT_TIMEOUT:
+			break;
+		default:
+			return -1;
+		}
+		if ((now = GetTickCount64()) >= deadline ||
+		    wait_for_any_event(handles, 2, (DWORD)(deadline - now)) == -1)
+			return -1;
+	}
+}
+
+/* Release the job only after readiness, otherwise stop this startup tree. */
+int
+w32_finish_controlpersist_startup(intptr_t proc, intptr_t startup_job, int ready)
+{
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits;
+	int ret = 0;
+
+	if (ready) {
+		memset(&limits, 0, sizeof(limits));
+		if (!SetInformationJobObject((HANDLE)startup_job,
+		    JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+			ready = 0;
+			ret = -1;
+		}
+	}
+	if (!ready) {
+		if (!TerminateJobObject((HANDLE)startup_job, 255))
+			ret = -1;
+		if (WaitForSingleObject((HANDLE)proc, 10000) != WAIT_OBJECT_0)
+			ret = -1;
+	}
+	CloseHandle((HANDLE)startup_job);
+	return ret;
+}
+
+/* Signal readiness only after dropping startup stdio and the console. */
+void
+w32_signal_controlpersist_ready(void)
+{
+	if (controlpersist_ready_event == NULL ||
+	    !SetEvent(controlpersist_ready_event))
+		fatal("cannot signal persistent master readiness");
+	CloseHandle(controlpersist_ready_event);
+	controlpersist_ready_event = NULL;
+}
+
+/* close a process handle returned by w32_spawn_control_master */
+void
+w32_close_handle(intptr_t h)
+{
+	if (h != -1 && h != 0)
+		CloseHandle((HANDLE)h);
+}
+
+/* Decode the private startup handles exactly once, before parsing options. */
+char *
+w32_controlpersist_args(int *argc, char ***argv)
+{
+	char *marker = NULL, *end, *p;
+	char **args;
+	size_t len, count = 0;
+	unsigned long long number;
+	HANDLE handles[2];
+	DWORD size, flags;
+	const char *view;
+	char *copy;
+
+	_dupenv_s(&marker, &len, W32_CONTROLPERSIST_ENV);
+	controlpersist_master = marker != NULL;
+	if (marker == NULL)
+		return NULL;
+	if (*argc != 1 || _putenv_s(W32_CONTROLPERSIST_ENV, "") != 0)
+		fatal("invalid persistent master invocation");
+	p = marker;
+	for (int i = 0; i < _countof(handles); i++) {
+		errno = 0;
+		number = _strtoui64(p, &end, 10);
+		handles[i] = (HANDLE)(uintptr_t)number;
+		if (errno || end == p || *end != ',' || number != (uintptr_t)number)
+			fatal("invalid persistent master handle");
+		p = end + 1;
+		if ((intptr_t)handles[i] <= 0 ||
+		    !GetHandleInformation(handles[i], &flags) || !(flags & HANDLE_FLAG_INHERIT) ||
+		    !SetHandleInformation(handles[i], HANDLE_FLAG_INHERIT, 0))
+			fatal("invalid persistent master handle");
+	}
+	size = strtoul(p, &end, 10);
+	if (end == p || *end || !size || size > MASTER_ARGS_MAX ||
+	    (view = MapViewOfFile(handles[1], FILE_MAP_READ, 0, 0, size)) == NULL)
+		fatal("invalid persistent master arguments");
+	if ((copy = malloc(size)) == NULL)
+		fatal("allocating persistent master arguments");
+	memcpy(copy, view, size);
+	UnmapViewOfFile(view);
+	CloseHandle(handles[1]);
+	if (copy[size - 1] != 0)
+		fatal("unterminated persistent master argument");
+	for (DWORD i = 0; i < size; i++)
+		if (copy[i] == 0)
+			count++;
+	if (count < 2 || *copy == 0)
+		fatal("missing persistent master destination or argv");
+	if ((args = calloc(count, sizeof(*args))) == NULL)
+		fatal("allocating persistent master arguments");
+	p = copy + strlen(copy) + 1;
+	count--;
+	for (size_t i = 0; i < count; i++) {
+		args[i] = p;
+		p += strlen(p) + 1;
+	}
+	free(marker);
+	controlpersist_ready_event = handles[0];
+	*argc = (int)count;
+	*argv = args;
+	return copy;
+}
+
+int
+w32_is_controlpersist_master(void)
+{
+	return controlpersist_master == 1;
+}
+
+/* detach the persistent master from the shared console once auth is done */
+void
+w32_detach_console(void)
+{
+	FreeConsole();
+}
+
+/* A mux client may have only console stdin, with both outputs redirected.
+ * GetConsoleScreenBufferInfo needs an output handle, not the input handle. */
+int
+w32_get_console_winsize(struct winsize *ws)
+{
+	CONSOLE_SCREEN_BUFFER_INFO info;
+	HANDLE output;
+	BOOL ok;
+
+	output = CreateFileW(L"CONOUT$", GENERIC_READ,
+	    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	if (output == INVALID_HANDLE_VALUE) {
+		errno = ENOTTY;
+		return -1;
+	}
+	ok = GetConsoleScreenBufferInfo(output, &info);
+	CloseHandle(output);
+	if (!ok) {
+		errno = ENOTTY;
+		return -1;
+	}
+	memset(ws, 0, sizeof(*ws));
+	ws->ws_col = info.srWindow.Right - info.srWindow.Left + 1;
+	ws->ws_row = info.srWindow.Bottom - info.srWindow.Top + 1;
 	return 0;
 }
 
@@ -1233,7 +1659,7 @@ readpassphrase(const char *prompt, char *outBuf, size_t outBufLen, int flags)
 		} else if (ch == L'\b') { /* backspace */
 			if (current_index > 0) {
 				if (flags & RPP_ECHO_ON)
-					wprintf_s(L"%c \b", ch);
+					_cputws(L"\b \b");
 
 				/* overwrite last character - remove any utf8 extended chars */
 				while (current_index > 0 && (outBuf[current_index - 1] & 0xC0) == 0x80)
@@ -1267,7 +1693,7 @@ readpassphrase(const char *prompt, char *outBuf, size_t outBufLen, int flags)
 			current_index += utf8_read;
 
 			if(flags & RPP_ECHO_ON)
-				wprintf_s(L"%c", ch);
+				_putwch(ch);
 		}
 	}
 
@@ -2046,12 +2472,21 @@ bash_to_win_path(const char *in, char *out, const size_t out_len)
 	return retVal;
 }
 
+/*
+ * getpeereid() emulation for AF_UNIX sockets emulated over named pipes.
+ * There are no numeric uids on Windows; the contract provided is: succeed
+ * with euid == geteuid() iff the pipe peer process runs as the same Windows
+ * user, integrity level and elevation state. This also authenticates a
+ * server to its clients, which the server-controlled DACL cannot do.
+ */
 int
 getpeereid(int s, uid_t *euid, gid_t *egid)
 {
-	verbose("%s is not supported", __func__);
-	errno = ENOTSUP;
-	return -1;
+	if (w32_mux_authenticate(s, 0) == -1)
+		return -1;
+	*euid = geteuid();
+	*egid = getegid();
+	return 0;
 }
 
 int
