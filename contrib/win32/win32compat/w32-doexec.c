@@ -377,9 +377,26 @@ int do_exec_windows(struct ssh *ssh, Session *s, const char *command, int pty) {
 	}
 	else {
 		posix_spawn_file_actions_t actions;
+		posix_spawnattr_t attr, *spawn_attr = NULL;
+		int is_file_transfer, spawn_result;
 		char *spawn_argv[4] = { NULL, };
-		exec_command = build_exec_command(command);
+		exec_command = build_exec_command(command, &is_file_transfer);
+		if (command != NULL && exec_command == NULL) {
+			error("build_exec_command: %s", strerror(errno));
+			goto cleanup;
+		}
 		debug3("exec_command: %s", exec_command);
+
+		/* Avoid opening a desktop console for ordinary piped sessions. */
+		if (!s->is_subsystem && !s->forced && !is_file_transfer &&
+		    strstr(s->pw->pw_shell, "ssh-shellhost") == NULL) {
+			if (posix_spawnattr_init(&attr) != 0 ||
+			    posix_spawnattr_setflags(&attr, POSIX_SPAWN_WIN32_NO_WINDOW) != 0) {
+				error("posix_spawnattr initialization: %s", strerror(errno));
+				goto cleanup;
+			}
+			spawn_attr = &attr;
+		}
 
 		if (shell_type == SH_PS || shell_type == SH_BASH ||
 			shell_type == SH_CYGWIN || (shell_type == SH_OTHER) && arg_escape) {
@@ -442,12 +459,15 @@ int do_exec_windows(struct ssh *ssh, Session *s, const char *command, int pty) {
 			}
 		}
 
-		if (posix_spawn(&pid, spawn_argv[0], &actions, NULL, spawn_argv, NULL) != 0) {
+		spawn_result = posix_spawn(&pid, spawn_argv[0], &actions, spawn_attr, spawn_argv, NULL);
+		posix_spawn_file_actions_destroy(&actions);
+		if (spawn_attr != NULL)
+			posix_spawnattr_destroy(spawn_attr);
+		if (spawn_result != 0) {
 			errno = EOTHER;
 			error("posix_spawn: %s", strerror(errno));
 			goto cleanup;
 		}
-		posix_spawn_file_actions_destroy(&actions);
 	}
 
 	memset(&job_info, 0, sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));

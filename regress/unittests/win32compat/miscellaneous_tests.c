@@ -3,6 +3,8 @@
 #include <sys/stat.h>
 #include <misc_internal.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #include <unistd.h>
 
 #include "../test_helper/test_helper.h"
@@ -329,30 +331,44 @@ void
 test_build_exec_command()
 {
 	char *out;
+	int is_file_transfer;
 
 	TEST_START("arg is null");
-	out = build_exec_command(NULL);
+	out = build_exec_command(NULL, &is_file_transfer);
 	ASSERT_PTR_EQ(out, NULL);
+	ASSERT_INT_EQ(is_file_transfer, 0);
+	TEST_DONE();
+
+	TEST_START("ordinary command");
+	out = build_exec_command("echo hello", &is_file_transfer);
+	ASSERT_STRING_EQ(out, "echo hello");
+	ASSERT_INT_EQ(is_file_transfer, 0);
+	free(out);
 	TEST_DONE();
 
 	TEST_START("scp tests");
-	out = build_exec_command("sCp -arg");	
+	out = build_exec_command("sCp -arg", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "scp.exe -arg");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
-	out = build_exec_command("sCp.exe -arg1 -arg2");
+	out = build_exec_command("sCp.exe -arg1 -arg2", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "scp.exe -arg1 -arg2");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
 	TEST_DONE();
 
 	TEST_START("sftp tests");
-	out = build_exec_command("internal-sftp \"arg1 arg2\"");
+	out = build_exec_command("internal-sftp \"arg1 arg2\"", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "sftp-server.exe \"arg1 arg2\"");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
-	out = build_exec_command("SFTP-server.exe -arg");
+	out = build_exec_command("SFTP-server.exe -arg", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "sftp-server.exe -arg");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
-	out = build_exec_command("sftp-SERVER -arg");	
+	out = build_exec_command("sftp-SERVER -arg", &is_file_transfer);
 	ASSERT_STRING_EQ(out, "sftp-server.exe -arg");
+	ASSERT_INT_EQ(is_file_transfer, 1);
 	free(out);
 	TEST_DONE();
 }
@@ -420,6 +436,129 @@ test_build_commandline_string()
 	TEST_DONE();
 }
 
+static int
+parent_console_has_process(DWORD pid)
+{
+	DWORD pids[256], count, i;
+
+	count = GetConsoleProcessList(pids, ARRAYSIZE(pids));
+	ASSERT_U32_GT(count, 0);
+	ASSERT_U32_LE(count, ARRAYSIZE(pids));
+	for (i = 0; i < count; i++)
+		if (pids[i] == pid)
+			return 1;
+	return 0;
+}
+
+static void
+read_pipe(int fd, char *buf, size_t len, const char *marker)
+{
+	size_t used = strlen(buf);
+	int n;
+
+	while (marker == NULL || strstr(buf, marker) == NULL) {
+		ASSERT_SIZE_T_LT(used + 1, len);
+		n = read(fd, buf + used, (unsigned int)(len - used - 1));
+		if (n == -1 && errno == EINTR)
+			continue;
+		ASSERT_INT_GE(n, 0);
+		if (n == 0)
+			break;
+		used += n;
+		buf[used] = '\0';
+	}
+	if (marker != NULL)
+		ASSERT_PTR_NE(strstr(buf, marker), NULL);
+}
+
+static void
+spawn_console_probe(short flags, int expect_parent_console)
+{
+	posix_spawn_file_actions_t actions;
+	posix_spawnattr_t attr, *attrp = NULL;
+	int in[2], out[2], err[2], status;
+	pid_t pid;
+	char cmd[MAX_PATH], out_buf[256] = "", err_buf[256] = "";
+	char *argv[] = { NULL, "/d", "/s", "/c",
+	    "echo spawn-ready&findstr /l spawn-input&>&2 echo spawn-error&exit 37",
+	    NULL };
+
+	ASSERT_U32_GT(GetSystemDirectoryA(cmd, MAX_PATH), 0);
+	ASSERT_INT_EQ(strcat_s(cmd, MAX_PATH, "\\cmd.exe"), 0);
+	argv[0] = cmd;
+
+	ASSERT_INT_EQ(pipe(in), 0);
+	ASSERT_INT_EQ(pipe(out), 0);
+	ASSERT_INT_EQ(pipe(err), 0);
+	ASSERT_INT_EQ(posix_spawn_file_actions_init(&actions), 0);
+	ASSERT_INT_EQ(posix_spawn_file_actions_adddup2(&actions, in[0], STDIN_FILENO), 0);
+	ASSERT_INT_EQ(posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO), 0);
+	ASSERT_INT_EQ(posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO), 0);
+	if (flags != 0) {
+		ASSERT_INT_EQ(posix_spawnattr_init(&attr), 0);
+		ASSERT_INT_EQ(posix_spawnattr_setflags(&attr, flags), 0);
+		attrp = &attr;
+	}
+
+	ASSERT_INT_EQ(posix_spawn(&pid, cmd, &actions, attrp, argv, NULL), 0);
+	posix_spawn_file_actions_destroy(&actions);
+	if (attrp != NULL)
+		posix_spawnattr_destroy(attrp);
+	close(in[0]);
+	close(out[1]);
+	close(err[1]);
+
+	/* cmd is attached to its console before it can write the first marker. */
+	read_pipe(out[0], out_buf, sizeof(out_buf), "spawn-ready");
+	ASSERT_INT_EQ(parent_console_has_process(pid), expect_parent_console);
+
+	ASSERT_INT_EQ(write(in[1], "spawn-input\r\n", 13), 13);
+	close(in[1]);
+	read_pipe(out[0], out_buf, sizeof(out_buf), NULL);
+	read_pipe(err[0], err_buf, sizeof(err_buf), NULL);
+	close(out[0]);
+	close(err[0]);
+	ASSERT_INT_EQ(waitpid(pid, &status, 0), pid);
+	ASSERT_INT_EQ(WEXITSTATUS(status), 37);
+
+	ASSERT_PTR_NE(strstr(out_buf, "spawn-input"), NULL);
+	ASSERT_PTR_EQ(strstr(out_buf, "spawn-error"), NULL);
+	ASSERT_PTR_NE(strstr(err_buf, "spawn-error"), NULL);
+	ASSERT_PTR_EQ(strstr(err_buf, "spawn-ready"), NULL);
+}
+
+void
+test_posix_spawn_no_window()
+{
+	char *test_env = NULL;
+	size_t len = 0;
+
+	/* SSH_TEST_ENVIRONMENT independently adds CREATE_NO_WINDOW to every spawn. */
+	_dupenv_s(&test_env, &len, "SSH_TEST_ENVIRONMENT");
+	ASSERT_INT_EQ(_putenv_s("SSH_TEST_ENVIRONMENT", ""), 0);
+
+	TEST_START("posix_spawn without attributes shares the parent console");
+	spawn_console_probe(0, 1);
+	TEST_DONE();
+
+	TEST_START("posix_spawn with SETPGROUP shares the parent console");
+	spawn_console_probe(POSIX_SPAWN_SETPGROUP, 1);
+	TEST_DONE();
+
+	TEST_START("posix_spawn with WIN32_NO_WINDOW does not share the parent console");
+	spawn_console_probe(POSIX_SPAWN_WIN32_NO_WINDOW, 0);
+	TEST_DONE();
+
+	TEST_START("posix_spawn with WIN32_NO_WINDOW and SETPGROUP does not share the parent console");
+	spawn_console_probe(POSIX_SPAWN_WIN32_NO_WINDOW | POSIX_SPAWN_SETPGROUP, 0);
+	TEST_DONE();
+
+	if (test_env != NULL) {
+		_putenv_s("SSH_TEST_ENVIRONMENT", test_env);
+		free(test_env);
+	}
+}
+
 void
 miscellaneous_tests()
 {
@@ -432,4 +571,5 @@ miscellaneous_tests()
 	test_chroot();
 	test_build_exec_command();
 	test_build_commandline_string();
+	test_posix_spawn_no_window();
 }
