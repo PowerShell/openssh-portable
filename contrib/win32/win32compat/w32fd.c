@@ -50,6 +50,7 @@
 #include <assert.h>
 #include <direct.h>
 #include <winioctl.h>
+#include <winternl.h>
 #include "Shlwapi.h"
 #include <sys\utime.h>
 #include "misc_internal.h"
@@ -60,6 +61,7 @@
 struct w32fd_table {
 	w32_fd_set occupied;		/*bit map for tracking occipied table entries*/
 	struct w32_io* w32_ios[MAX_FDS];/*array of references to mapped w32_io objects*/
+	enum w32_io_type stdio_pipe_types[STDERR_FILENO + 1];
 };
 
 /* mapping table*/
@@ -280,13 +282,51 @@ w32_io_is_io_available(struct w32_io* pio, BOOL rd)
 		return fileio_is_io_available(pio, rd);
 }
 
+static enum w32_io_type
+inherited_pipe_type(HANDLE handle)
+{
+	typedef NTSTATUS (NTAPI *NtQueryInformationFileFn)(HANDLE,
+	    PIO_STATUS_BLOCK, PVOID, ULONG, FILE_INFORMATION_CLASS);
+	const FILE_INFORMATION_CLASS file_mode_information = (FILE_INFORMATION_CLASS)16;
+	NtQueryInformationFileFn query;
+	HMODULE ntdll;
+	IO_STATUS_BLOCK iosb;
+	ULONG mode;
+
+	ntdll = GetModuleHandleW(L"ntdll.dll");
+	if (ntdll == NULL)
+		return NONSOCK_FD;
+	query = (NtQueryInformationFileFn)GetProcAddress(ntdll, "NtQueryInformationFile");
+	if (query != NULL && query(handle, &iosb, &mode, sizeof(mode),
+	    file_mode_information) == 0 && iosb.Information == sizeof(mode) &&
+	    (mode & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT)))
+		return NONSOCK_SYNC_FD;
+	return NONSOCK_FD;
+}
+
+static void
+resolve_inherited_pipe(struct w32_io *pio)
+{
+	enum w32_io_type *type = pio->internal.inherited_pipe_type;
+
+	if (type == NULL)
+		return;
+	if (*type == UNKNOWN_FD)
+		*type = inherited_pipe_type(pio->handle);
+	pio->type = *type;
+	pio->internal.inherited_pipe_type = NULL;
+}
+
 void
 w32_io_on_select(struct w32_io* pio, BOOL rd)
 {
 	if ((pio->type == SOCK_FD))
 		socketio_on_select(pio, rd);
-	else
+	else {
+		if (rd)
+			resolve_inherited_pipe(pio);
 		fileio_on_select(pio, rd);
+	}
 }
 
 #define CHECK_FD(fd) do {							\
@@ -565,6 +605,7 @@ w32_read(int fd, void *dst, size_t max)
 	if (fd_table.w32_ios[fd]->type == SOCK_FD)
 		return socketio_recv(fd_table.w32_ios[fd], dst, max, 0);
 
+	resolve_inherited_pipe(fd_table.w32_ios[fd]);
 	return fileio_read(fd_table.w32_ios[fd], dst, max);
 }
 
@@ -576,6 +617,7 @@ w32_write(int fd, const void *buf, size_t max)
 	if (fd_table.w32_ios[fd]->type == SOCK_FD)
 		return socketio_send(fd_table.w32_ios[fd], buf, max, 0);
 
+	resolve_inherited_pipe(fd_table.w32_ios[fd]);
 	return fileio_write_wrapper(fd_table.w32_ios[fd], buf, max);
 }
 
@@ -1000,6 +1042,7 @@ w32_dup2(int oldfd, int newfd)
 	}
 
 	pio->type = fd_table.w32_ios[oldfd]->type;
+	pio->internal.inherited_pipe_type = fd_table.w32_ios[oldfd]->internal.inherited_pipe_type;
 	if (pio->type == SOCK_FD)
 		pio->internal.state = SOCK_READY;
 
@@ -1283,6 +1326,20 @@ fd_encode_state(const posix_spawn_file_actions_t *file_actions, HANDLE aux_h[])
 	return encoded;
 }
 
+static void
+restore_stdio_type(int fd, enum w32_io_type type)
+{
+	struct w32_io *pio = fd_table.w32_ios[fd];
+
+	if (pio == NULL)
+		return;
+	pio->type = type;
+	if (type == SOCK_FD)
+		pio->internal.state = SOCK_READY;
+	else if (type == NONSOCK_FD && FILETYPE(pio) == FILE_TYPE_PIPE)
+		pio->internal.inherited_pipe_type = &fd_table.stdio_pipe_types[fd];
+}
+
 /* decodes fd info from an encoded binary blob */
 static void
 fd_decode_state(char* enc_buf)
@@ -1301,15 +1358,9 @@ fd_decode_state(char* enc_buf)
 	CryptStringToBinary(enc_buf, 0, CRYPT_STRING_BASE64 | CRYPT_STRING_STRICT, buf, &req, &skipped, &out_flags);
 
 	std_fd_state = (struct std_fd_state *)buf;
-	fd_table.w32_ios[0]->type = std_fd_state->in_type;
-	if (fd_table.w32_ios[0]->type == SOCK_FD)
-		fd_table.w32_ios[0]->internal.state = SOCK_READY;
-	fd_table.w32_ios[1]->type = std_fd_state->out_type;
-	if (fd_table.w32_ios[1]->type == SOCK_FD)
-		fd_table.w32_ios[1]->internal.state = SOCK_READY;
-	fd_table.w32_ios[2]->type = std_fd_state->err_type;
-	if (fd_table.w32_ios[2]->type == SOCK_FD)
-		fd_table.w32_ios[2]->internal.state = SOCK_READY;
+	restore_stdio_type(STDIN_FILENO, std_fd_state->in_type);
+	restore_stdio_type(STDOUT_FILENO, std_fd_state->out_type);
+	restore_stdio_type(STDERR_FILENO, std_fd_state->err_type);
 	num_inherited = std_fd_state->num_inherited;
 
 	c = (struct inh_fd_state*)(buf + 8);
