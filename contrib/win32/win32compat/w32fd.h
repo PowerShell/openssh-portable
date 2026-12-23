@@ -117,6 +117,7 @@ struct w32_io {
 	/*handle specific internal state context, used by sockets and pipes*/
 	struct {
 		enum w32_io_sock_state state;
+		enum w32_io_type *inherited_pipe_type;
 		void* context;
 	}internal;
 };
