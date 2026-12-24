@@ -2,6 +2,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <misc_internal.h>
+#include <w32api_proxies.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -421,6 +422,19 @@ test_build_commandline_string()
 }
 
 void
+test_ntstatus_to_dos_error()
+{
+	TEST_START("NTSTATUS to DOS error translation");
+
+	/* 0xC0000022 is STATUS_ACCESS_DENIED */
+	ASSERT_INT_EQ(pRtlNtStatusToDosError((NTSTATUS)0xC0000022L), ERROR_ACCESS_DENIED);
+	/* second call takes the path where the function pointer is cached */
+	ASSERT_INT_EQ(pRtlNtStatusToDosError((NTSTATUS)0xC0000022L), ERROR_ACCESS_DENIED);
+
+	TEST_DONE();
+}
+
+void
 miscellaneous_tests()
 {
 	//test_ioctl();
@@ -432,4 +446,5 @@ miscellaneous_tests()
 	test_chroot();
 	test_build_exec_command();
 	test_build_commandline_string();
+	test_ntstatus_to_dos_error();
 }
