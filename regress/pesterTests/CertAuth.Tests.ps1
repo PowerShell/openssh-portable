@@ -108,7 +108,7 @@ Describe "E2E scenarios for certificate authentication" -Tags "CI" {
             $LASTEXITCODE | Should Be 0
 
             # Only a certificate from this CA can authenticate. Keep CASignatureAlgorithms at its default.
-            $sshdArgs = "-d -f `"$sshdconfig`" -E `"$logFile`" -o `"TrustedUserCAKeys=$ca.pub`""
+            $sshdArgs = '-d -f "{0}" -E "{1}" -o "TrustedUserCAKeys=\"{2}.pub\""' -f $sshdconfig, $logFile, $ca
             $sshdArgs += " -o AuthorizedKeysFile=none -o AuthenticationMethods=publickey"
             try {
                 Start-SSHDTestDaemon -WorkDir $opensshbinpath -Arguments $sshdArgs -Port 47004
