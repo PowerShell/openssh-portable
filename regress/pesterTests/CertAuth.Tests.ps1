@@ -88,6 +88,37 @@ Describe "E2E scenarios for certificate authentication" -Tags "CI" {
             #check the command is run as AuthorizedPrincipalsCommandUser
             (gc $pcOutFile).Contains($ssouser) | Should Be $true          
         }
+
+        It "$tC.$tI - allow ML-DSA44-Ed25519 CA signatures by default in the client" {
+            $config = ssh -G -T -F none localhost
+            $LASTEXITCODE | Should Be 0
+            $caAlgorithms = ($config -match '^CASignatureAlgorithms ') -split '[ ,]'
+            ($caAlgorithms -contains 'ssh-mldsa44-ed25519') | Should Be $true
+        }
+
+        It "$tC.$tI - authenticate with an Ed25519 certificate signed by an ML-DSA44-Ed25519 CA" {
+            $ca = Join-Path $TestDrive "hybrid_ca"
+            $key = Join-Path $TestDrive "hybrid_ca_user"
+            # Pass an empty passphrase through Windows PowerShell and PowerShell Core.
+            ssh-keygen -q -t mldsa44-ed25519 -f $ca --% -N ""
+            $LASTEXITCODE | Should Be 0
+            ssh-keygen -q -t ed25519 -f $key --% -N ""
+            $LASTEXITCODE | Should Be 0
+            ssh-keygen -q -s $ca -I $pkuser -n $pkuser -V -5m:+1h "$key.pub"
+            $LASTEXITCODE | Should Be 0
+
+            # Only a certificate from this CA can authenticate. Keep CASignatureAlgorithms at its default.
+            $sshdArgs = "-d -f `"$sshdconfig`" -E `"$logFile`" -o `"TrustedUserCAKeys=$ca.pub`""
+            $sshdArgs += " -o AuthorizedKeysFile=none -o AuthenticationMethods=publickey"
+            try {
+                Start-SSHDTestDaemon -WorkDir $opensshbinpath -Arguments $sshdArgs -Port 47004
+                $o = ssh -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -i $key -p 47004 $pkuser@$server echo 3456
+                $LASTEXITCODE | Should Be 0
+                $o | Should Be "3456"
+            } finally {
+                Stop-SSHDTestDaemon -Port 47004
+            }
+        }
     }
 
 }
