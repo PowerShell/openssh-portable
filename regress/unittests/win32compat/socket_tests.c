@@ -700,6 +700,66 @@ socket_typical_ssh_payload_tests() {
 	freeaddrinfo(servinfo);
 }
 
+static DWORD WINAPI
+socket_close_late_send(LPVOID fd)
+{
+	Sleep(50);
+	send(*(int*)fd, "late", 4, 0);
+	return 0;
+}
+
+void
+socket_close_pending_read_tests()
+{
+	TEST_START("close waits for a pending read to complete");
+	{
+		HANDLE thread;
+		ULONGLONG start, elapsed;
+		int dup_fd;
+
+		memset(&hints, 0, sizeof(hints));
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_STREAM;
+		retValue = getaddrinfo("127.0.0.1", PORT, &hints, &servinfo);
+		ASSERT_INT_EQ(retValue, 0);
+		listen_fd = socket(servinfo->ai_family, servinfo->ai_socktype, servinfo->ai_protocol);
+		ASSERT_INT_NE(listen_fd, -1);
+		ASSERT_INT_EQ(bind(listen_fd, servinfo->ai_addr, servinfo->ai_addrlen), 0);
+		ASSERT_INT_EQ(listen(listen_fd, BACKLOG), 0);
+		connect_fd = socket(servinfo->ai_family, servinfo->ai_socktype, servinfo->ai_protocol);
+		ASSERT_INT_NE(connect_fd, -1);
+		ASSERT_INT_EQ(connect(connect_fd, servinfo->ai_addr, servinfo->ai_addrlen), 0);
+		freeaddrinfo(servinfo);
+		their_addr_len = sizeof(their_addr);
+		accept_fd = accept(listen_fd, (struct sockaddr*)&their_addr, &their_addr_len);
+		ASSERT_INT_NE(accept_fd, -1);
+
+		/* select starts an async read on connect_fd, nothing arrives yet */
+		FD_ZERO(&read_set);
+		FD_SET(connect_fd, &read_set);
+		time_val.tv_sec = 0;
+		time_val.tv_usec = 1000;
+		ASSERT_INT_EQ(select(connect_fd + 1, &read_set, NULL, NULL, &time_val), 0);
+
+		/* the second descriptor keeps the read pending after the first one is closed */
+		dup_fd = dup(connect_fd);
+		ASSERT_INT_NE(dup_fd, -1);
+		thread = CreateThread(NULL, 0, socket_close_late_send, &accept_fd, 0, NULL);
+		ASSERT_PTR_NE(thread, NULL);
+		start = GetTickCount64();
+		ASSERT_INT_EQ(close(connect_fd), 0);
+		elapsed = GetTickCount64() - start;
+		/* returns when the read completes: not at once, and not at the limit of 1 s */
+		ASSERT_INT_EQ(elapsed >= 30 && elapsed < 900, 1);
+		WaitForSingleObject(thread, INFINITE);
+		CloseHandle(thread);
+		ASSERT_INT_EQ(close(dup_fd), 0);
+		ASSERT_INT_EQ(close(accept_fd), 0);
+		ASSERT_INT_EQ(close(listen_fd), 0);
+	}
+	TEST_DONE();
+}
+
 void
 socket_tests()
 {
@@ -708,4 +768,5 @@ socket_tests()
 	socket_nonblocking_io_tests();
 	socket_select_tests();
 	socket_typical_ssh_payload_tests();
+	socket_close_pending_read_tests();
 }
