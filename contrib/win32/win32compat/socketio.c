@@ -626,7 +626,7 @@ socketio_shutdown(struct w32_io* pio, int how)
 	SET_ERRNO_ON_ERROR(shutdown(pio->sock, how));
 }
 
-/* how long close() waits for the completion of aborted io, in milliseconds */
+/* how long close() waits for pending io to complete, in milliseconds */
 #define SOCKET_CLOSE_IO_TIMEOUT 1000
 
 /* socket close() implementation */
@@ -634,13 +634,20 @@ int
 socketio_close(struct w32_io* pio)
 {
 	debug4("close - io:%p", pio);
+	/*
+	 * closesocket() does not cancel the read if another handle to the socket
+	 * is open. Writes are not canceled here: send() has already reported them
+	 * as done.
+	 */
+	if (pio->internal.state == SOCK_READY && pio->read_details.pending)
+		CancelIoEx((HANDLE)pio->sock, &pio->read_overlapped);
 	closesocket(pio->sock);
 	/* wait for pending io to abort */
 	SleepEx(0, TRUE);
 	if (pio->internal.state == SOCK_READY) {
 		/*
-		 * closesocket() only initiates the cancellation: the overlapped
-		 * structures and buffers must stay until the io has completed
+		 * the cancellation is only initiated: the overlapped structures
+		 * and buffers must stay until the io has completed
 		 */
 		ULONGLONG deadline = GetTickCount64() + SOCKET_CLOSE_IO_TIMEOUT;
 		while ((pio->read_details.pending || pio->write_details.pending) &&
@@ -650,7 +657,6 @@ socketio_close(struct w32_io* pio)
 		if (pio->read_details.pending || pio->write_details.pending) {
 			error("close - IO is still pending on closed socket. read:%d, write:%d, io:%p",
 				pio->read_details.pending, pio->write_details.pending, pio);
-			debug_assert_internal();
 			/* the overlapped structures and buffers are still in use, do not free them */
 			return 0;
 		}

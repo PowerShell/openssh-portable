@@ -700,22 +700,13 @@ socket_typical_ssh_payload_tests() {
 	freeaddrinfo(servinfo);
 }
 
-static DWORD WINAPI
-socket_close_late_send(LPVOID fd)
-{
-	Sleep(50);
-	send(*(int*)fd, "late", 4, 0);
-	return 0;
-}
-
 void
 socket_close_pending_read_tests()
 {
-	TEST_START("close waits for a pending read to complete");
+	TEST_START("close ends a pending read");
 	{
-		HANDLE thread;
-		ULONGLONG start, elapsed;
 		int dup_fd;
+		char buf[16];
 
 		memset(&hints, 0, sizeof(hints));
 		hints.ai_family = AF_INET;
@@ -741,18 +732,21 @@ socket_close_pending_read_tests()
 		time_val.tv_usec = 1000;
 		ASSERT_INT_EQ(select(connect_fd + 1, &read_set, NULL, NULL, &time_val), 0);
 
-		/* the second descriptor keeps the read pending after the first one is closed */
+		/* closing the first descriptor must end its read, although the second one is open */
 		dup_fd = dup(connect_fd);
 		ASSERT_INT_NE(dup_fd, -1);
-		thread = CreateThread(NULL, 0, socket_close_late_send, &accept_fd, 0, NULL);
-		ASSERT_PTR_NE(thread, NULL);
-		start = GetTickCount64();
 		ASSERT_INT_EQ(close(connect_fd), 0);
-		elapsed = GetTickCount64() - start;
-		/* returns when the read completes: not at once, and not at the limit of 1 s */
-		ASSERT_INT_EQ(elapsed >= 30 && elapsed < 900, 1);
-		WaitForSingleObject(thread, INFINITE);
-		CloseHandle(thread);
+
+		/* so the next data goes to the second descriptor; the timeout only detects a failure */
+		ASSERT_INT_EQ(send(accept_fd, "late", 4, 0), 4);
+		FD_ZERO(&read_set);
+		FD_SET(dup_fd, &read_set);
+		time_val.tv_sec = 10;
+		time_val.tv_usec = 0;
+		ASSERT_INT_EQ(select(dup_fd + 1, &read_set, NULL, NULL, &time_val), 1);
+		ASSERT_INT_EQ(recv(dup_fd, buf, sizeof(buf), 0), 4);
+		ASSERT_INT_EQ(memcmp(buf, "late", 4), 0);
+
 		ASSERT_INT_EQ(close(dup_fd), 0);
 		ASSERT_INT_EQ(close(accept_fd), 0);
 		ASSERT_INT_EQ(close(listen_fd), 0);
